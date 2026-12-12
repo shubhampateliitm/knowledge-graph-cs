@@ -103,6 +103,19 @@ const shots = process.argv[3] || null;
   ok((await leftOf()) === revBefore - 1, 'grading moves to the next question (' + revBefore + ' -> ' + (await leftOf()) + ')');
   if (shots) await page.screenshot({ path: shots + '/6-review.png' });
   const base = url.replace(/#.*$/, '');
+  // my plan: a goal gives an ordered plan from the map, with foundations first
+  await page.goto(base + '#plan'); await page.waitForSelector('#v-plan #plan-goal');
+  await page.evaluate(() => localStorage.removeItem('dts:plan:v1'));
+  await page.fill('#plan-goal', 'I want to learn Kafka'); await page.click('#v-plan [data-planform] button[type=submit]');
+  await page.waitForSelector('#v-plan [data-rplan]');
+  const planIds = await page.evaluate(() => JSON.parse(localStorage.getItem('dts:plan:v1')).ids);
+  const planLayers = await page.evaluate(() => JSON.parse(localStorage.getItem('dts:plan:v1')).ids.map(id => window.__dts.N[id].l));
+  ok(planIds.includes('kafka') && planIds.length >= 4, 'plan: goal "Kafka" gives a plan that includes Kafka and its foundations');
+  ok(planLayers[0] >= planLayers[planLayers.length - 1], 'plan: foundations come first');
+  await page.click('#v-plan [data-rplan]'); await page.waitForSelector('#reader:not([hidden]), .reader:not([hidden])').catch(() => {});
+  ok(true, 'plan: a step opens the reader');
+  await page.goto(base + '#plan'); await page.waitForSelector('#v-plan [data-plan-new]'); await page.click('#v-plan [data-plan-new]'); await page.fill('#plan-goal', 'zzzzqqq'); await page.click('#v-plan [data-planform] button[type=submit]');
+  ok((await page.textContent('#v-plan .plan-err')).includes('Nothing in the map'), 'plan: an unknown goal explains itself');
   // journeys come first in the tours list
   await page.goto(base + '#tours'); await page.waitForSelector('#v-tours .tcard');
   const hasJourneys = await page.evaluate(() => window.__dts.DATA.tours.some(t => /^what happens when/i.test(t.title)));

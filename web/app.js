@@ -383,6 +383,107 @@ function introHTML(){
   <p class="note">${DATA.nodes.length} concepts, ${DATA.edges.length} links, ${DATA.stats.refs} sources and about ${Math.round(DATA.stats.words/1000)}k words of reading. Versions checked as of December 2026. Dashed links are analogies rather than mechanisms. Press <span class="kbd">/</span> to search.</p></div>`;
 }
 
+/* ---------------- my plan: a learning plan for a goal ---------------- */
+// Built from the graph (instant, offline). When the page can ask Claude, "Personalise with Claude" asks for a better ordered plan;
+// every id Claude returns is checked against the graph, so a plan can only hold real concepts.
+const PLAN_KEY = "dts:plan:v1";
+const PLAN_STOP = new Set("i me my want wants to learn learning about how the a an and or of in on for with understand understanding master study basics basic introduction intro get good at become being be can do is are what why from into using use engineer engineering developer development please teach need know data store system systems work works way ways".split(" "));
+const planUI = {goal:"", size:12, hours:5, busy:false, err:""};
+function planLoad(){ try{ return JSON.parse(localStorage.getItem(PLAN_KEY))||null; }catch(e){ return null; } }
+function planSave(p){ try{ if(p) localStorage.setItem(PLAN_KEY, JSON.stringify(p)); else localStorage.removeItem(PLAN_KEY); }catch(e){} }
+function planTokens(goal){
+  return [...new Set(String(goal).toLowerCase().replace(/[^a-z0-9+#. ]+/g," ").split(/\s+/).map(w=>w.replace(/^[.]+|[.]+$/g,"")).filter(w=>w.length>1 && !PLAN_STOP.has(w)))].map(w=>w.length>3 && w.endsWith("s") && !w.endsWith("ss") ? w.slice(0,-1) : w);
+}
+function planSeeds(goal){
+  const toks = planTokens(goal); if(!toks.length) return [];
+  const g = " "+toks.join(" ")+" ", scored = [];
+  DATA.nodes.forEach(n=>{
+    const lab = " "+n.label.toLowerCase().replace(/[^a-z0-9+#. ]+/g," ")+" ", rest = ((n.m||"")+" "+(n.st||"")+" "+n.cat).toLowerCase();
+    let s = 0;
+    toks.forEach(t=>{ if(n.id===t) s+=8; if(lab.includes(" "+t+" ")) s+=7; else if(lab.includes(t)) s+=4; if(rest.includes(t)) s+=1.5; });
+    if(toks.length>1 && lab.includes(" "+toks.join(" ")+" ")) s+=6;
+    if(s>=4) scored.push([s + (n.deep?0.5:0) + Math.min(n.indeg,30)/100 - n.label.length/1000, n.id]);
+  });
+  return scored.sort((a,b)=>b[0]-a[0]).slice(0,3).map(x=>x[1]);
+}
+function planFromGraph(goal, size){
+  const seeds = planSeeds(goal); if(!seeds.length) return null;
+  const depth = size<=8 ? 1 : size<=14 ? 2 : 3, cand = {};
+  seeds.forEach(sid=>{
+    let front = [sid], seen = new Set([sid]);
+    for(let d=1; d<=depth; d++){ const nx=[];
+      front.forEach(id=>N[id].kids.forEach(e=>{ if(e.k!=="builds" || seen.has(e.t)) return; seen.add(e.t); nx.push(e.t);
+        const c = cand[e.t] || (cand[e.t]={n:0, sc:0, via:{from:id, r:e.r}}); c.n++; c.sc += 1/d + N[e.t].indeg/60; }));
+      front = nx; }
+  });
+  const pick = Object.entries(cand).filter(([id])=>!seeds.includes(id)).sort((a,b)=>b[1].n-a[1].n || b[1].sc-a[1].sc).slice(0, Math.max(0,size-seeds.length)).map(x=>x[0]);
+  const set = new Set([...seeds, ...pick]), order = [], done = new Set();
+  const visit = id=>{ if(done.has(id)) return; done.add(id); N[id].kids.filter(e=>e.k==="builds" && set.has(e.t)).sort((a,b)=>N[b.t].l-N[a.t].l||byLabel(N[a.t],N[b.t])).forEach(e=>visit(e.t)); order.push(id); };
+  [...set].sort((a,b)=>N[b].l-N[a].l||byLabel(N[a],N[b])).forEach(visit);
+  const why = {};
+  order.forEach(id=>{ if(seeds.includes(id)) why[id] = "This is the topic you asked for."; else { const v=cand[id].via; why[id] = "Needed for "+N[v.from].label+": "+v.r; } });
+  return {goal, by:"graph", title:"Learning plan: "+goal, summary:"Built from the map. Foundations come first and each step builds on the ones before it.", ids:order, why, made:Date.now()};
+}
+function planWeeks(p, hours){
+  const per = Math.max(30, hours*60), weeks = []; let cur = [], mins = 0;
+  p.ids.forEach(id=>{ const m = N[id].rm; if(cur.length && mins+m > per*1.15){ weeks.push(cur); cur=[]; mins=0; } cur.push(id); mins+=m; });
+  if(cur.length) weeks.push(cur); return weeks;
+}
+function planHTML(){
+  const p = planLoad(), claudeOK = !!(window.claude && typeof window.claude.use==="function");
+  const form = `<form class="plan-form" data-planform><label for="plan-goal" class="plan-l">What do you want to learn?</label>
+    <input id="plan-goal" class="plan-in" type="text" placeholder="For example: Kafka, how databases store data, consensus" value="${esc(planUI.goal||(p&&p.goal)||"")}" autocomplete="off" maxlength="200">
+    <div class="plan-opts"><label>Size <select id="plan-size"><option value="6"${planUI.size===6?" selected":""}>Short (about 6 concepts)</option><option value="12"${planUI.size===12?" selected":""}>Standard (about 12)</option><option value="20"${planUI.size===20?" selected":""}>Thorough (about 20)</option></select></label>
+    <label>Time per week <select id="plan-hours"><option value="2"${planUI.hours===2?" selected":""}>2 hours</option><option value="5"${planUI.hours===5?" selected":""}>5 hours</option><option value="10"${planUI.hours===10?" selected":""}>10 hours</option></select></label></div>
+    <div class="btnrow"><button type="submit" class="btn primary"${planUI.busy?" disabled":""}>Build my plan</button>${claudeOK?`<button type="button" class="btn" data-plan-claude${planUI.busy?" disabled":""}>${planUI.busy?"Asking Claude…":"Personalise with Claude"}</button>`:""}</div>
+    ${planUI.err?`<p class="plan-err" role="alert">${esc(planUI.err)}</p>`:""}<p class="plan-note">${claudeOK?"“Build my plan” uses only the map and works offline. “Personalise with Claude” sends your goal and the list of concept names to Claude for a better ordered plan.":"The plan is built from the map, on this device. Nothing is sent anywhere."}</p></form>`;
+  if(!p) return `<div class="plan"><h2 class="vh">My plan</h2><p class="sub">Say what you want to learn. You get an ordered list of concepts from the map, foundations first, with time estimates.</p>${form}</div>`;
+  const ids = p.ids.filter(id=>N[id]), weeks = planWeeks({ids}, planUI.hours), mins = ids.reduce((s,id)=>s+N[id].rm,0), read = ids.filter(id=>Store.status(id)==="read").length;
+  let k = 0;
+  const steps = weeks.map((w,wi)=>`<div class="cat tgrp">Week ${wi+1} · ${w.reduce((s,id)=>s+N[id].rm,0)} min</div>${w.map(id=>{ const n=N[id], i=k++; return `<button type="button" class="step" style="--c:${lc(n.l)}" data-rplan="${i}"><span class="rail"><span class="dot num" aria-hidden="true">${i+1}</span></span><span class="body"><span class="sl"><span class="sn">${esc(n.label)}</span><span class="tag">L${n.l} · ${esc(LAYERS[n.l].n)} · ${n.rm} min</span>${markHTML(id)}</span><span class="sx">${esc((p.why&&p.why[id])||n.m)}</span></span></button>`; }).join("")}`).join("");
+  return `<div class="plan"><div class="eyebrow">${p.by==="claude"?"Personalised with Claude":"Built from the map"}</div><h2 class="vh">${esc(p.title||"Your plan")}</h2>
+    <p class="sub">${esc(p.summary||"")}</p><p class="plan-stat">${ids.length} concepts · about ${Math.round(mins/60*10)/10} hours · ${weeks.length} week${weeks.length===1?"":"s"} at ${planUI.hours} h a week · ${read} read</p>
+    <div class="btnrow"><button type="button" class="btn primary" data-rplan="${Math.min(ids.findIndex(id=>Store.status(id)!=="read")<0?0:ids.findIndex(id=>Store.status(id)!=="read"), ids.length-1)}">${read?"Continue the plan":"Start at step 1"}</button><button type="button" class="btn" data-plan-new>Make a new plan</button></div>
+    <div class="plan-steps">${steps}</div><details class="plan-edit"><summary>Change goal or size</summary>${form}</details></div>`;
+}
+function renderPlan(){ $("v-plan").innerHTML = planHTML(); }
+function planReadForm(){ const g=$("plan-goal"); if(g) planUI.goal=g.value.trim(); const s=$("plan-size"), h=$("plan-hours"); if(s) planUI.size=+s.value; if(h) planUI.hours=+h.value; }
+function planBuild(){
+  planReadForm(); planUI.err="";
+  if(!planUI.goal){ planUI.err="Type a goal first."; return renderPlan(); }
+  const p = planFromGraph(planUI.goal, planUI.size);
+  if(!p){ planUI.err="Nothing in the map matches that yet. Try a tool or an idea, such as Kafka, hashing, or transactions."; return renderPlan(); }
+  planSave(p); renderPlan();
+}
+async function planAsk(){
+  planReadForm(); planUI.err="";
+  if(!planUI.goal){ planUI.err="Type a goal first."; return renderPlan(); }
+  let sample = null; try{ sample = await window.claude.use("sample"); }catch(e){}
+  if(!sample){ planUI.err="Claude is not available on this page. Use “Build my plan” instead."; return renderPlan(); }
+  planUI.busy = true; renderPlan();
+  const goal = planUI.goal, size = planUI.size;
+  const index = DATA.nodes.map(n=>n.id+"|"+n.label+"|L"+n.l+"|"+n.rm+"m").join("\n");
+  const readIds = Object.entries(Store.me.progress||{}).filter(([k,v])=>v.status==="read" && N[k]).map(([k])=>k).join(",");
+  const prompt = `You design learning plans from a fixed map of computer science concepts. Layers: L0 products and tools, L1 systems, L2 core techniques, L3 CS foundations, L4 maths and theory, L5 physics and first principles.
+The learner is a senior software engineer whose first language is not English. Use plain, short sentences.
+Goal: ${JSON.stringify(goal)}
+Target length: about ${size} concepts. Concepts the learner has already read (leave them out): ${readIds||"none"}.
+Choose concepts ONLY from the list below, using the exact id. Put foundations first, so each concept builds on the ones before it. End with the concepts closest to the goal.
+Reply with JSON only: {"title": string, "summary": string (one or two short sentences), "steps": [{"id": string, "why": string (one short sentence: why this step, for this goal)}]}
+Concept list (id|label|layer|minutes):
+${index}`;
+  try{
+    const out = await sample.json(prompt, {modelTier:"default"});
+    const seen = new Set(), steps = (out && Array.isArray(out.steps) ? out.steps : []).filter(s=>s && typeof s.id==="string" && N[s.id] && !seen.has(s.id) && seen.add(s.id)).slice(0, 30);
+    if(steps.length < 3) throw new Error("Claude returned too few known concepts. Try again, or use “Build my plan”.");
+    const why = {}; steps.forEach(s=>{ why[s.id] = String(s.why||"").slice(0,300); });
+    planSave({goal, by:"claude", title:String(out.title||("Learning plan: "+goal)).slice(0,120), summary:String(out.summary||"").slice(0,400), ids:steps.map(s=>s.id), why, made:Date.now()});
+  }catch(e){
+    planUI.err = e && e.code==="rate_limited" ? "Claude is busy. Wait a minute and try again, or use “Build my plan”." : e && e.code==="not_granted" ? "Claude is not available for this page. Use “Build my plan” instead." : (e && e.message) || "Claude could not make a plan. Use “Build my plan” instead.";
+  }
+  planUI.busy = false; if(state.view==="plan") renderPlan();
+}
+
 /* ---------------- tours ---------------- */
 function renderTours(){
   const t = DATA.tours[state.tour];
@@ -1072,7 +1173,7 @@ const pathSeq = () => ({name:"Your path", ids:state.path.slice()});
 function refreshMarks(){ if(R.open){ const a=$("reader").querySelector(".rd-actions"); const id=curId(); if(a&&id){ a.outerHTML = actionsHTML(id, getComputedStyle($("reader")).getPropertyValue("--c")); } } else render(false); }
 
 /* ---------------- render ---------------- */
-const VIEWS = ["explore","tours","courses","design","algorithms","architecture","problems","atlas","library","you"];
+const VIEWS = ["explore","plan","tours","courses","design","algorithms","architecture","problems","atlas","library","you"];
 function render(scrollCols){
   $("tab-problems").hidden = !hasPM();
   renderStrip();
@@ -1085,8 +1186,9 @@ function render(scrollCols){
   $("v-design").hidden = v!=="design"; $("v-algorithms").hidden = v!=="algorithms"; $("v-architecture").hidden = v!=="architecture"; $("v-problems").hidden = v!=="problems";
   document.querySelector(".desk").classList.toggle("wide", v==="design"||v==="algorithms"||v==="architecture");
   document.querySelector(".desk").classList.toggle("pmv", v==="problems");
-  $("v-tours").hidden = v!=="tours"; $("v-courses").hidden = v!=="courses"; $("v-atlas").hidden = v!=="atlas"; $("v-library").hidden = v!=="library"; $("v-you").hidden = v!=="you";
+  $("v-plan").hidden = v!=="plan"; $("v-tours").hidden = v!=="tours"; $("v-courses").hidden = v!=="courses"; $("v-atlas").hidden = v!=="atlas"; $("v-library").hidden = v!=="library"; $("v-you").hidden = v!=="you";
   if(v==="explore"){ renderTrail(); renderCols(scrollCols); }
+  if(v==="plan") renderPlan();
   if(v==="tours") renderTours();
   if(v==="courses") renderCourses();
   if(v==="design") renderDesign();
@@ -1138,6 +1240,9 @@ document.addEventListener("click", async e=>{
     if(d.read){ const inSeq = SEQ() && SEQ().ids.includes(d.read); return openRead({type:"node", id:d.read}, inSeq?{}:{seq: (!R.open && state.view==="explore" && state.path.includes(d.read)) ? pathSeq() : null}); }
     if(d.essay!==undefined) return openRead({type:"layer", l:+d.essay}, {seq:null});
     if(d.rpath!==undefined) return openRead({type:"path", ids:state.path.slice()}, {seq:pathSeq()});
+    if(d.rplan!==undefined){ const pl=planLoad(); if(!pl) return; const ids=pl.ids.filter(id=>N[id]); return openRead({type:"node", id:ids[+d.rplan]}, {seq:{name:pl.title||"My plan", ids, notes:ids.map(id=>(pl.why&&pl.why[id])||"")}}); }
+    if(d.planNew!==undefined){ planSave(null); planUI.err=""; return renderPlan(); }
+    if(d.planClaude!==undefined) return planAsk();
     if(d.rtour!==undefined){ const t=DATA.tours[state.tour]; return openRead({type:"node", id:t.steps[+d.rtour][0]}, {seq:{name:t.title, ids:t.steps.map(s=>s[0]), notes:t.steps.map(s=>s[1])}}); }
     if(d.rseq!==undefined) return openRead({type:"node", id:SEQ().ids[+d.rseq]});
     if(d.rmap){ closeRead(); return exploreFrom(d.rmap); }
@@ -1157,6 +1262,7 @@ document.addEventListener("click", async e=>{
     if(d.pick){ const id=d.pick; if(isDes(id)) return openRead({type:"design", id:id.slice(7)}, {seq:null}); if(/^L\d$/.test(id)) return openRead({type:"layer", l:+id[1]}, {seq:null}); if(d.open==="read"){ exploreFrom(id); return openRead({type:"node", id}, {seq:null}); } return exploreFrom(id); }
   } catch(err){ toast("Something went wrong: "+err.message); }
 });
+document.addEventListener("submit", e=>{ if(e.target.matches("[data-planform]")){ e.preventDefault(); planBuild(); } });
 document.addEventListener("keydown", e=>{
   if(e.key==="Escape" && tipOpen()){ e.preventDefault(); const f = TIP.for; tipHide(true); if(f) f.focus(); return; }
   if(e.key==="Escape" && R.open && document.activeElement!==$("q")){ e.preventDefault(); return backRead(); }
