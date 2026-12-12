@@ -235,7 +235,7 @@ const markHTML = id => { const s=Store.status(id); return s==="read"?`<span clas
 
 /* ---------------- state ---------------- */
 const firstJourney = DATA.tours.findIndex(isJourney);
-const state = { algo:{tab:"viz", viz:"bubble", prob:null}, program:"bs", course:"CS111", view:"explore", start:0, path:["kafka","commitlog","wal"], sel:"wal", tour:Math.max(0, firstJourney), tstep:0, filter:"", expand:{}, libKind:"all", libQ:"", libN:120, pfam:"", pkind:null };
+const state = { algo:{tab:"viz", viz:"bubble", prob:null}, program:"bs", course:"CS111", view:"explore", start:0, path:[], sel:null, tour:Math.max(0, firstJourney), tstep:0, filter:"", expand:{}, libKind:"all", libQ:"", libN:120, pfam:"", pkind:null };
 
 /* ---------------- strip ---------------- */
 function renderStrip(){
@@ -257,12 +257,12 @@ function pmBand(){
 /* ---------------- explore ---------------- */
 function itemHTML(n, col, edge, pressed){
   const why = edge ? `<span class="it-why">${esc(edge.r)}</span>` : "";
-  const tags = (edge&&edge.k==="inspired"?`<span class="tag">analogy</span>`:"") + (edge&&N[edge.s].l===n.l?`<span class="tag">uses</span>`:"") + `<span class="tag">L${n.l}</span>` + (n.deep?`<span class="tag">deep</span>`:"");
+  const tags = (edge&&edge.k==="inspired"?`<span class="tag">analogy</span>`:"") + (edge&&N[edge.s].l===n.l?`<span class="tag">uses</span>`:"") + `<span class="tag">L${n.l}</span>` + (n.deep?"":`<span class="tag">short read</span>`);
   const kids = n.kids.length;
-  return `<button type="button" class="item" style="--c:${lc(n.l)}" data-col="${col}" data-id="${n.id}" aria-pressed="${pressed}"><span class="bar${edge&&edge.k==="inspired"?" dash":""}"></span><span><span class="it-top"><span class="it-label">${esc(n.label)}</span>${tags}</span>${why}</span><span class="it-n" title="${kids} parts below">${markHTML(n.id)}${kids?kids+" ›":""}</span></button>`;
+  return `<button type="button" class="item" style="--c:${lc(n.l)}" data-col="${col}" data-id="${n.id}" aria-pressed="${pressed}"><span class="bar${edge&&edge.k==="inspired"?" dash":""}"></span><span><span class="it-top"><span class="it-label">${esc(n.label)}</span><span class="tags">${tags}</span></span>${why}</span><span class="it-n" title="${kids} parts below" aria-label="${kids} parts below">${markHTML(n.id)}${kids?kids+" ›":""}</span></button>`;
 }
 function renderTrail(){
-  if(!state.path.length){ $("trail").innerHTML = `<span class="lbl">Your path</span><span class="empty">Pick anything in the first column to start breaking it down.</span>`; return; }
+  if(!state.path.length){ $("trail").innerHTML = `<span class="lbl">Your path</span><span class="empty">Pick anything in the first column to start breaking it down.</span><button type="button" class="rlist" data-startpath="kafka,commitlog,wal">Or try an example path</button>`; return; }
   $("trail").innerHTML = `<span class="lbl">Your path</span>` + state.path.map((id,i)=>`${i?'<span class="sep">↓</span>':""}<button type="button" class="crumb" style="--c:${lc(N[id].l)}" data-crumb="${i}"><span class="sw"></span>${esc(N[id].label)}</button>`).join("")
     + (state.path.length>1?`<button type="button" class="rlist" data-rpath>Read this path · ${state.path.reduce((s,id)=>s+N[id].rm,0)} min · ${state.path.reduce((s,id)=>s+N[id].nr,0)} sources</button>`:"");
 }
@@ -270,7 +270,7 @@ function renderCols(scroll){
   const L = state.start, f = state.filter.trim().toLowerCase();
   const first = byLayer[L].filter(n=>!f || (n.label+" "+n.cat+" "+n.m).toLowerCase().includes(f));
   const cats = [...new Set(first.map(n=>n.cat))];
-  let html = `<div class="col" style="--c:${lc(L)}"><div class="col-h"><span class="k">Start · L${L}</span><span class="t">${esc(LAYERS[L].n)}</span><button type="button" class="essay-link" style="--c:${lc(L)}" data-essay="${L}">Read what this layer adds · ${LAYERS[L].rm} min</button><input id="cf" type="search" placeholder="Filter this layer" value="${esc(state.filter)}" aria-label="Filter layer"></div><div class="col-b">` +
+  let html = `<div class="col" style="--c:${lc(L)}"><div class="col-h"><span class="k">Start · L${L}</span><span class="t">${esc(LAYERS[L].n)}</span><span class="hint">The number on the right shows how many parts each idea breaks into.</span><button type="button" class="essay-link" style="--c:${lc(L)}" data-essay="${L}">Read what this layer adds · ${LAYERS[L].rm} min</button><input id="cf" type="search" placeholder="Filter this layer" value="${esc(state.filter)}" aria-label="Filter layer"></div><div class="col-b">` +
     (first.length ? cats.map(c=>`<div class="cat">${esc(c)}</div>` + first.filter(n=>n.cat===c).sort(byLabel).map(n=>itemHTML(n,0,null,state.path[0]===n.id)).join("")).join("") : `<div class="bedrock">No matches in this layer.</div>`) + `</div></div>`;
   state.path.forEach((id,i)=>{
     const n = N[id];
@@ -284,12 +284,22 @@ function renderCols(scroll){
   });
   const cols = $("cols"); cols.innerHTML = html;
   const cf = $("cf"); cf.addEventListener("input", ()=>{ state.filter = cf.value; const pos = cf.selectionStart; renderCols(false); const n=$("cf"); n.focus(); n.setSelectionRange(pos,pos); });
-  if(scroll) requestAnimationFrame(()=>{ cols.scrollTo({left:cols.scrollWidth, behavior:reduced?"auto":"smooth"}); });
+  if(scroll) requestAnimationFrame(()=>{
+    let left = cols.scrollWidth;
+    if(!narrow()){
+      const cs = [...cols.querySelectorAll(":scope > .col")], base = cols.getBoundingClientRect().left - cols.scrollLeft;
+      let w = 0, j = cs.length - 1;
+      for(; j >= 0; j--){ const r = cs[j].getBoundingClientRect(); w += r.width + 10; if(w - 10 > cols.clientWidth) { j++; break; } }
+      j = Math.max(0, Math.min(j, cs.length - 1));
+      left = cs[j].getBoundingClientRect().left - base;
+    }
+    cols.scrollTo({left, behavior:reduced?"auto":"smooth"});
+  });
 }
 
 /* ---------------- neighbourhood graph (SVG) ---------------- */
 function egoSVG(n){
-  const W=360, BH=26, gapY=50, MAXR=7;
+  const W=360, BH=34, gapY=46, MAXR=4;
   const up = n.pars.slice().sort((a,b)=>N[b.s].indeg-N[a.s].indeg).map(e=>({id:e.s,k:e.k}));
   const down = n.kids.map(e=>({id:e.t,k:e.k}));
   const rows = [];
@@ -300,7 +310,7 @@ function egoSVG(n){
     let items = row.slice(0, MAXR); const extra = row.length - items.length;
     const k = items.length + (extra>0?1:0), bw = Math.min(150, (W-12)/k - 6), y = 18 + ri*(BH+gapY);
     items.forEach((it,i)=>{ const x = 6 + (W-12)*(i+.5)/k - bw/2; pos[it.id+(it.me?"#me":"")]={x:x+bw/2, y, it}; it.x=x; it.y=y; it.bw=bw; });
-    if(extra>0){ const x = 6 + (W-12)*(k-.5)/k - bw/2; svg += `<text x="${x+bw/2}" y="${y+17}" text-anchor="middle" class="lt">+${extra} more</text>`; }
+    if(extra>0){ const x = 6 + (W-12)*(k-.5)/k - bw/2; svg += `<text x="${x+bw/2}" y="${y+21}" text-anchor="middle" class="lt">+${extra} more</text>`; }
     row.length = 0; row.push(...items);
   });
   const me = rows[up.length?1:0][0];
@@ -308,8 +318,12 @@ function egoSVG(n){
   if(up.length) rows[0].forEach(it=>{ svg = curve(it.x+it.bw/2, it.y+BH, me.x+me.bw/2, me.y, it.k==="inspired"?"insp":"") + svg; });
   if(down.length) rows[rows.length-1].forEach(it=>{ svg = curve(me.x+me.bw/2, me.y+BH, it.x+it.bw/2, it.y, it.k==="inspired"?"insp":"") + svg; });
   rows.forEach(row=>row.forEach(it=>{
-    const m = N[it.id], chars = Math.max(4, Math.floor(it.bw/6.2)); let t = m.label; if(t.length>chars) t = t.slice(0,chars-1)+"…";
-    svg += `<g class="nd${it.me?" me":""}${Store.status(it.id)==="read"?" read":""}" style="--c:${lc(m.l)}" data-gsel="${it.id}" tabindex="0" role="button" aria-label="${esc(m.label)}"><title>${esc(m.label)} · L${m.l}</title><rect x="${it.x}" y="${it.y}" width="${it.bw}" height="${BH}" rx="6"/><text x="${it.x+it.bw/2}" y="${it.y+16.5}" text-anchor="middle">${esc(t)}</text></g>`;
+    const m = N[it.id], chars = Math.max(5, Math.floor(it.bw/6.6)), words = m.label.split(/\s+/); let l1 = "", l2 = "";
+    words.forEach(w=>{ if(!l2 && (l1+" "+w).trim().length<=chars) l1 = (l1+" "+w).trim(); else l2 = (l2+" "+w).trim(); });
+    if(!l1){ l1 = m.label.slice(0,chars); l2 = m.label.slice(chars); }
+    if(l2.length>chars) l2 = l2.slice(0,chars-1)+"…";
+    const t = l1, tx = it.x+it.bw/2;
+    svg += `<g class="nd${it.me?" me":""}${Store.status(it.id)==="read"?" read":""}" style="--c:${lc(m.l)}" data-gsel="${it.id}" tabindex="0" role="button" aria-label="${esc(m.label)}"><title>${esc(m.label)} · L${m.l}</title><rect x="${it.x}" y="${it.y}" width="${it.bw}" height="${BH}" rx="6"/><text x="${tx}" y="${it.y+(l2?14:21)}" text-anchor="middle">${esc(l1)}${l2?`<tspan x="${tx}" dy="13">${esc(l2)}</tspan>`:""}</text></g>`;
   }));
   return `<svg class="ego" viewBox="0 0 ${W} ${H}" role="img" aria-label="What ${esc(n.label)} is built from, and what is built on it">${svg}</svg>`;
 }
@@ -354,7 +368,13 @@ function renderPanel(){
 }
 function introHTML(){
   const read = Object.values(Store.me.progress).filter(p=>p.status==="read").length;
-  return `<div class="intro"><div class="eyebrow">How to use this</div><h2>Six layers, from tools to first principles</h2>
+  const last = (Store.me.recent||[]).map(r=>r.id).find(id=>N[id]), LN = last && N[last], TJ = DATA.tours[state.tour];
+  const startHTML = `<div class="starthere"><div class="eyebrow">Start here</div>`
+    + (LN ? `<button type="button" class="start-card" style="--c:${lc(LN.l)}" data-read="${last}"><span class="stc-k">Continue where you left off</span><span class="stc-t">${esc(LN.label)}</span><span class="stc-d">L${LN.l} · ${LN.rm} min${Store.status(last)==="read"?" · read":""}</span></button>` : "")
+    + `<button type="button" class="start-card" style="--c:var(--l0)" data-startpath="kafka,commitlog,wal"><span class="stc-k">Try an example · about 1 minute</span><span class="stc-t">Follow Apache Kafka down to the write-ahead log</span><span class="stc-d">Three clicks. Each column shows what the idea is built on.</span></button>`
+    + (TJ ? `<button type="button" class="start-card" style="--c:var(--l3)" data-view="tours"><span class="stc-k">Take a guided tour</span><span class="stc-t">${esc(TJ.title)}</span><span class="stc-d">${TJ.steps.length} steps, from L${N[TJ.steps[0][0]].l} down to L${N[TJ.steps[TJ.steps.length-1][0]].l}.</span></button>` : "")
+    + `</div>`;
+  return `<div class="intro">${startHTML}<div class="eyebrow">How to use this</div><h2>Six layers, from tools to first principles</h2>
   <p>Every tool you use is built on ideas, which are built on older ideas, all the way down to physics and logic. Pick something at the top and keep clicking to break it down.</p>
   <ol><li><b>Explore:</b> each click opens the next column with what it is built on, and why.</li><li><b>Read:</b> every concept has a read (why it exists, how it works, what it stands on, why it makes sense, where it still hurts) and sources to go deeper. ${deepList.length} are deep reads of 5–12 minutes with history, a worked example and practical advice; the six layer essays take about 10 minutes each.</li><li><b>Tours:</b> ${DATA.tours.length} complete descents, such as Kafka down to quantum tunneling.</li><li><b>Library:</b> every book, paper and article cited, ranked by how many concepts rely on it.</li><li><b>You:</b> what you have read, saved and noted.</li></ol>
   ${read?`<p class="quip" style="--c:var(--l2)"><b>Your progress</b>${read} of ${DATA.nodes.length} concepts read. <button type="button" class="essay-link" style="display:inline;--c:var(--l2)" data-view="you">See your map</button></p>`:""}
@@ -369,7 +389,7 @@ function renderTours(){
   const card = i => { const x=DATA.tours[i], done=x.steps.filter(s=>Store.status(s[0])==="read").length; return `<button type="button" class="tcard" data-tour="${i}" aria-pressed="${i===state.tour}"><span class="tt">${esc(x.title)}</span><span class="ts">${esc(x.sub)}${done?` · ${done}/${x.steps.length} read`:""}</span><span class="tl" aria-hidden="true">${x.steps.map(s=>`<span style="--c:${lc(N[s[0]].l)};${Store.status(s[0])==="read"?"":"opacity:.45"}"></span>`).join("")}</span></button>`; };
   const idx = DATA.tours.map((x,i)=>i), jr = idx.filter(i=>isJourney(DATA.tours[i])), rest = idx.filter(i=>!isJourney(DATA.tours[i]));
   $("v-tours").innerHTML = `<div class="tlist">${jr.length?`<div class="cat tgrp">Journeys: what happens when…</div>${jr.map(card).join("")}<div class="cat tgrp">More tours</div>`:""}${rest.map(card).join("")}</div>
-  <div class="tsteps"><h2>${esc(t.title)}</h2><p class="sub">${esc(t.sub)} · ${t.steps.length} steps from L${N[t.steps[0][0]].l} to L${N[t.steps[t.steps.length-1][0]].l}</p><div class="btnrow" style="margin:-4px 0 14px"><button type="button" class="btn primary" data-rtour="0">Read the tour · ${t.steps.reduce((s,x)=>s+N[x[0]].rm,0)} min</button></div>
+  <div class="tsteps"><h2>${esc(t.title)}</h2><p class="sub">${esc(t.sub)} · ${t.steps.length} steps from L${N[t.steps[0][0]].l} to L${N[t.steps[t.steps.length-1][0]].l}</p><div class="btnrow" style="margin:-4px 0 14px"><button type="button" class="btn primary" data-rtour="0">Start at step 1 · ${t.steps.length} steps, about ${Math.round(t.steps.reduce((s,x)=>s+N[x[0]].rm,0)/t.steps.length)} min each</button></div>
   ${t.steps.map((s,i)=>{ const n=N[s[0]]; return `<button type="button" class="step" style="--c:${lc(n.l)}" data-tstep="${i}" aria-pressed="${i===state.tstep}"><span class="rail"><span class="dot num" aria-hidden="true">${i+1}</span></span><span class="body"><span class="sl"><span class="sn">${esc(n.label)}</span><span class="tag">L${n.l} · ${esc(LAYERS[n.l].n)}</span>${markHTML(n.id)}</span><span class="sx">${RI(s[1])}</span></span></button>`; }).join("")}</div>`;
 }
 
@@ -455,7 +475,7 @@ async function gradeReview(knew){
 }
 function reviewHTML(){
   const s = reviewSummary();
-  if(!s.all) return `<div id="review"><div class="rev-card"><p class="rev-meta">Review deck</p><p class="rev-q" style="font-weight:500">When you mark a deep read as read, its five self-check questions join your review deck. Each question comes back after 1, 3, 7, 21 and then 60 days while you keep answering it correctly, and goes back to the start when you miss it. This spacing is what moves ideas into long-term memory.</p></div></div>`;
+  if(!s.all) return `<div id="review"><div class="rev-card"><p class="rev-meta">Review deck · empty</p><p class="rev-q">No questions yet.</p><p class="rev-note">When you mark a deep read as read, its five self-check questions join your review deck. Each question comes back after 1, 3, 7, 21 and then 60 days while you keep answering it correctly, and goes back to the start when you miss it. This spacing is what moves ideas into long-term memory.</p></div></div>`;
   return `<div id="review"><div class="rev-card"><p class="rev-meta">Review deck · ${s.all} questions · ${s.boxes.map((n,i)=>`box ${i+1}: ${n}`).join(" · ")}</p><p class="rev-q">${s.due? `${s.due} question${s.due===1?" is":"s are"} due today.` : "Nothing is due today. Come back tomorrow."}</p>${s.due?`<div class="btnrow"><button type="button" class="btn on" data-revstart>Start review (${Math.min(20,s.due)})</button></div>`:""}</div></div>`;
 }
 
@@ -484,7 +504,7 @@ function renderYou(){
     <h3 class="ysec">Reading goal</h3>${goalHTML("you")}
     <h3 class="ysec">Review</h3>${reviewHTML()}${weakHTML(weakSpots(), "Weak spots: questions you missed that are still in the first review boxes.")}
     ${hasPM()?`<h3 class="ysec">Next problems</h3><div id="pm-next" class="pm-youbox"></div>`:""}
-    <h3 style="font-family:var(--font-mono);font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);font-weight:500;margin:18px 0 8px">Depth reached, layer by layer</h3>
+    <h3 style="font-family:var(--font-mono);font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);font-weight:500;margin:18px 0 8px">Depth reached, layer by layer</h3>
     ${LAYERS.map((L,i)=>{ const d=byLayer[i].filter(n=>readSet.has(n.id)).length; return `<div class="lprog" style="--c:${lc(i)}"><span><b>L${i}</b> ${esc(L.n)}</span><span class="track"><span class="fill" style="display:block;width:${Math.round(100*d/byLayer[i].length)}%"></span></span><span class="num">${d}/${byLayer[i].length}</span></div>`; }).join("")}
     <div style="height:18px"></div>
     ${started.length?`<h3 class="ysec">Continue reading</h3><div class="ylist">${started.map(id=>row(id, me.time[id]?fmt(me.time[id])+" so far":"")).join("")}</div>`:""}
@@ -493,7 +513,7 @@ function renderYou(){
     ${Object.keys(me.notes).length?`<h3 class="ysec">With your notes</h3><div class="ylist">${Object.keys(me.notes).filter(id=>N[id]).map(id=>row(id, me.notes[id]+" note"+(me.notes[id]===1?"":"s"))).join("")}</div>`:""}
     <div class="btnrow" style="margin-top:18px"><button type="button" class="btn" data-export>${STANDALONE?"Copy my data (JSON)":"Export my data (JSON)"}</button></div>`;
   if(hasPM() && window.DTSPM) window.DTSPM.fillNext($("pm-next"));
-  $("v-you").querySelectorAll(".ysec").forEach(h=>h.setAttribute("style","font-family:var(--font-mono);font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);font-weight:500;margin:0 0 8px"));
+  $("v-you").querySelectorAll(".ysec").forEach(h=>h.setAttribute("style","font-family:var(--font-mono);font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);font-weight:500;margin:0 0 8px"));
 }
 
 /* ---------------- reader ---------------- */
@@ -501,6 +521,7 @@ function refsHTML(refs){
   return `<ul class="refs">${refs.map(r=>`<li><span class="rk">${esc(KIND[r.k]||r.k)}</span><span><a href="${esc(refURL(r))}" target="_blank" rel="noopener noreferrer">${esc(r.t)}</a>${r.u?"":`<span class="via">${r.k==="paper"?"via Scholar":"via search"}</span>`}<span class="rw">${esc(r.w)}</span>${r.n?`<span class="rn">${esc(r.n)}</span>`:""}</span></li>`).join("")}</ul>`;
 }
 /* ---------- rich text (web/rich.js, content/FORMAT.md) ---------- */
+const capFirst = s => /^[a-z]{2,}(?![\w`\\(])/.test(s) ? s.charAt(0).toUpperCase() + s.slice(1) : s;
 const RI = (t, o) => RICH ? RICH.inline(t, Object.assign({blocks:false}, o)) : esc(t);
 const RP = (t, o) => RICH ? RICH.para(t, o) : `<p${o&&o.cls?` class="${o.cls}"`:""}>${esc(t)}</p>`;
 function P(list, cls){ return (list||[]).map((p,i)=>RP(p, {cls: i===0 ? cls : ""})).join(""); }
@@ -515,7 +536,7 @@ function runin(p){
 }
 function RIN(p, o){ const r = runin(p); return r ? RP(r[1], Object.assign({}, o, {pre:`<strong class="ri">${RI(r[0])}</strong> `})) : RP(p, o); }
 function PR(list){ return (list||[]).map(p=>RIN(p)).join(""); }
-function termsHTML(list){ return list&&list.length ? `<dl class="terms">${list.map(t=>{const i=t.indexOf(" — "); return i<0?`<div><dt>${RI(t)}</dt></div>`:`<div><dt>${RI(t.slice(0,i))}</dt><dd>${RI(t.charAt(i+3).toUpperCase()+t.slice(i+4))}</dd></div>`;}).join("")}</dl>` : ""; }
+function termsHTML(list){ return list&&list.length ? `<dl class="terms">${list.map(t=>{const i=t.indexOf(" — "); return i<0?`<div><dt>${RI(t)}</dt></div>`:`<div><dt>${RI(t.slice(0,i))}</dt><dd>${RI(capFirst(t.slice(i+3)))}</dd></div>`;}).join("")}</dl>` : ""; }
 function diagramHTML(list){ return list&&list.length ? `<figure class="diagram"><pre tabindex="0" aria-label="Diagram">${esc(list.join("\n"))}</pre></figure>` : ""; }
 // "Common misunderstandings": the first sentence (up to "In fact") is the myth, the rest is the fact
 function mythFact(p){
@@ -595,7 +616,7 @@ const TIP = { el:null, for:null, t:null };
 function tipShow(b){
   if(!TIP.el){ TIP.el = document.createElement("div"); TIP.el.id = "tm-tip"; TIP.el.className = "tm-tip"; TIP.el.setAttribute("role","tooltip"); TIP.el.hidden = true; document.body.appendChild(TIP.el); }
   clearTimeout(TIP.t); TIP.for = b;
-  TIP.el.innerHTML = `<b>${esc(b.dataset.term)}</b>${RI(b.dataset.def.charAt(0).toUpperCase() + b.dataset.def.slice(1))}`; TIP.el.hidden = false;
+  TIP.el.innerHTML = `<b>${esc(b.dataset.term)}</b>${RI(capFirst(b.dataset.def))}`; TIP.el.hidden = false;
   const w = Math.min(340, innerWidth - 24); TIP.el.style.maxWidth = w + "px";
   const r = b.getBoundingClientRect(), tw = TIP.el.offsetWidth, th = TIP.el.offsetHeight, above = r.top - th - 10 > 60;
   TIP.el.style.left = Math.max(12, Math.min(innerWidth - tw - 12, r.left + r.width/2 - tw/2)) + "px";
@@ -1007,7 +1028,7 @@ async function renderReader(){
     else { col="var(--fg)"; title="Reading list"; mins=null; await Promise.all(c.ids.map(id=>Store.read(id))); if(R.cur!==c) return; body = pathRead(c.ids); }
   } catch(e){ body = `<p class="empty">Could not load this read: ${esc(e.message)}</p>`; }
   el.style.setProperty("--c", col);
-  el.innerHTML = `<div class="rd-bar"><button type="button" class="btn" data-rback>${R.hist.length?"← Back":"← Close"}</button><span class="rt"><span class="rt-t">${esc(title)}</span>${mins?`<span class="mono">${mins} min</span>`:""}<span class="rd-cur" id="rcur" aria-hidden="true"></span></span>${c.type==="node"?`<button type="button" class="btn" data-rmap="${c.id}">Show in map</button>`:""}<button type="button" class="btn" data-rclose aria-label="Close reader">✕</button><span class="rd-prog" id="rprog"></span></div><article class="rd-wrap">${body}<p class="foot">${DATA.nodes.length} concepts, ${DATA.stats.refs} sources and about ${Math.round(DATA.stats.words/1000)}k words of reading in this map. Links marked "via Scholar" or "via search" open a search for that title. Facts checked as of December 2026.</p></article>`;
+  el.innerHTML = `<div class="rd-bar">${R.hist.length?`<button type="button" class="btn" data-rback>← Back</button>`:""}<span class="rt"><span class="rt-t">${esc(title)}</span>${mins?`<span class="mono">${mins} min</span>`:""}<span class="rd-cur" id="rcur" aria-hidden="true"></span></span>${c.type==="node"?`<button type="button" class="btn" data-rmap="${c.id}">Show in map</button>`:""}<button type="button" class="btn" data-rclose aria-label="Close reader"><span aria-hidden="true">✕</span><span class="bl"> Close</span></button><span class="rd-prog" id="rprog"></span></div><article class="rd-wrap">${body}<p class="foot">${DATA.nodes.length} concepts, ${DATA.stats.refs} sources and about ${Math.round(DATA.stats.words/1000)}k words of reading in this map. Links marked "via Scholar" or "via search" open a search for that title. Facts checked as of December 2026.</p></article>`;
   el.scrollTop = 0; updProg();
   const h1 = el.querySelector("h1"); if(h1){ h1.tabIndex=-1; try{ h1.focus({preventScroll:true}); }catch(e){} }
   const id = curId(); if(id) fillNotes(id);
@@ -1057,8 +1078,9 @@ function render(scrollCols){
   renderStrip();
   const v = state.view;
   document.querySelectorAll(".tabs button").forEach(b=>b.setAttribute("aria-pressed", String(b.dataset.view===v)));
-  const tb = document.querySelector('.tabs button[aria-pressed="true"]'), bar = tb && tb.parentNode;
-  if(tb && bar.scrollWidth > bar.clientWidth) bar.scrollTo({left: tb.offsetLeft - (bar.clientWidth - tb.offsetWidth)/2, behavior: "auto"});
+  const tb = document.querySelector('.tabs button[aria-pressed="true"]'), bar = document.querySelector(".tabs");
+  if(tb && bar.scrollWidth > bar.clientWidth){ const tr = tb.getBoundingClientRect(), br = bar.getBoundingClientRect(); bar.scrollTo({left: bar.scrollLeft + (tr.left - br.left) - (bar.clientWidth - tr.width)/2, behavior: "auto"}); }
+  $("strip").hidden = v!=="explore"; document.querySelector(".app").classList.toggle("nostrip", v!=="explore");
   $("v-explore").hidden = v!=="explore"; $("cols").hidden = v!=="explore";
   $("v-design").hidden = v!=="design"; $("v-algorithms").hidden = v!=="algorithms"; $("v-architecture").hidden = v!=="architecture"; $("v-problems").hidden = v!=="problems";
   document.querySelector(".desk").classList.toggle("wide", v==="design"||v==="algorithms"||v==="architecture");
@@ -1124,6 +1146,7 @@ document.addEventListener("click", async e=>{
     if(d.course){ if(R.open) closeRead(); state.course=d.course; state.program = CUR.programs.find(p=>p.groups.some(g=>g.courses.includes(d.course)) && p.id===state.program) ? state.program : (CUR.programs.find(p=>p.groups.some(g=>g.courses.includes(d.course)))||{id:state.program}).id; if(state.view!=="courses") setView("courses"); else render(false); const ts=$("v-courses").querySelector(".tsteps"); if(ts) ts.scrollTop=0; return; }
     if(d.rcourse){ const c=COURSE[d.rcourse]; return openRead({type:"node", id:c.concepts[0]}, {seq:{name:courseLabel(c.code), ids:c.concepts.slice()}}); }
     if(d.layer!==undefined){ state.view="explore"; state.start=+d.layer; state.path=[]; state.sel=null; state.filter=""; return render(true); }
+    if(d.startpath){ const ids=d.startpath.split(",").filter(id=>N[id]); if(ids.length){ state.view="explore"; state.start=N[ids[0]].l; state.filter=""; state.path=ids; state.sel=ids[ids.length-1]; state.expand={}; render(true); } return; }
     if(d.col!==undefined){ const c=+d.col; state.path = state.path.slice(0,c).concat([d.id]); state.sel=d.id; state.expand={}; render(true); if(!narrow()) $("panel").scrollTop=0; return; }
     if(d.crumb!==undefined){ state.path = state.path.slice(0,+d.crumb+1); state.sel = state.path[state.path.length-1]; return render(true); }
     if(d.explore) return exploreFrom(d.explore);
