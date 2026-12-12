@@ -9,6 +9,9 @@ who wants to **truly understand** each idea, not just recognize it. English is n
 A deep read is a 10 to 14 minute lesson (about **2,000 to 2,800 words**). After reading it, the reader should be
 able to explain the idea to a colleague, reason about its costs, and know where to read further.
 
+**Also read `content/STYLE.md`** (sentence-level rules: no teasers, hype or slogans) and run
+`python3 tools/check_style.py <file>` on every draft.
+
 ## What every read must answer
 
 1. **Why does this exist?** What problem forced someone to invent it? What does it give the layer above?
