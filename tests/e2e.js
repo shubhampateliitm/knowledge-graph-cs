@@ -127,7 +127,7 @@ const shots = process.argv[3] || null;
   await an.locator('[data-anim="prev"]').click();
   ok((await an.locator('.an-cap').textContent()) === cap2, 'animation steps back');
   await page.click('#reader #rs-concepts [data-read="conshash"]'); await page.waitForSelector('#reader h1:text("Consistent hashing")');
-  ok(/Appears in design questions:.*URL shortener/.test(await page.textContent('#reader .rd-wrap')), 'concept read lists the design questions that use it');
+  ok(/URL shortener/.test(await page.textContent('#reader #rs-designs')) && await page.locator('#reader .toc a[data-jump="rs-designs"]').count() === 1, 'concept read lists the design questions that use it ("Use it in a design")');
   await page.click('#reader [data-rback]'); await page.waitForSelector('#reader #rs-followups');
   ok((await page.textContent('#reader h1')) === 'Design a URL shortener', 'back returns to the design');
   await page.click('#reader [data-dstudy]'); await page.waitForSelector('#reader .seqnav');
@@ -148,6 +148,23 @@ const shots = process.argv[3] || null;
   ok(!!(await page.$('#reader #rs-how .anim')) && (await page.textContent('#reader #rs-how .an-k')) === 'frame 1 of 2', 'animation renders inside How it works');
   await page.click('#reader #rs-interview summary'); ok(await page.isVisible('#reader #rs-interview details[open] p'), 'interview answer opens');
   ok(await page.locator('#reader .toc a[data-jump="rs-interview"]').count() === 1, 'TOC links the interview section');
+  // reading aids: guess first and a quick check inside How it works; intuition comes before the mechanism
+  ok(order.indexOf('rs-intuition') < order.indexOf('rs-how'), '"Why it makes sense" comes before How it works');
+  ok(await page.locator('#reader #rs-how .predict .predict-q').count() === 1 && await page.locator('#reader #rs-how .checkpoint .quiz details').count() === 2, 'How it works has a guess-first question and a two-question quick check');
+  ok(await page.locator('#reader .prereq .prereq-i').count() >= 1, 'unread ideas below are listed as "read first"');
+  // reading goal reorders sections and is remembered
+  await page.click('#reader [data-goal="interview"]'); await page.waitForSelector('#reader [data-goal="interview"].on');
+  const order2 = await page.evaluate(() => [...document.querySelectorAll('#reader .rd-sec')].map(x => x.id));
+  ok(order2.indexOf('rs-interview') < order2.indexOf('rs-tradeoffs') && order2.indexOf('rs-interview') < order2.indexOf('rs-example'), 'goal "Interview prep" moves the interview section up');
+  await page.click('#reader [data-goal="learn"]'); await page.waitForSelector('#reader [data-goal="learn"].on');
+  const order3 = await page.evaluate(() => [...document.querySelectorAll('#reader .rd-sec')].map(x => x.id));
+  ok(JSON.stringify(order3) === JSON.stringify(order), 'goal "Learning the idea" restores the default order');
+  await page.click('#reader [data-rclose]');
+  // case studies and ref notes (real content)
+  await page.goto(base + '#read/kafka'); await page.waitForSelector('#reader #rs-case .case');
+  ok(/Cloudflare/.test(await page.textContent('#reader #rs-case')) && !(await page.isVisible('#reader #rs-case .case-l')), 'case study shows the problem and hides the answer');
+  await page.click('#reader #rs-case .case-d summary'); ok(await page.isVisible('#reader #rs-case .case-l'), 'case study opens to what they built and the lesson');
+  ok(await page.locator('#reader #rs-deeper .rn').count() >= 1, 'a source can carry a note on why to read it');
   await page.click('#reader [data-rclose]');
   // algorithms: a visualizer, step by step
   await page.click('[data-view="algorithms"]'); await page.waitForSelector('#av-stage');

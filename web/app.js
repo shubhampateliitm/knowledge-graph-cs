@@ -360,7 +360,7 @@ function introHTML(){
   ${read?`<p class="quip" style="--c:var(--l2)"><b>Your progress</b>${read} of ${DATA.nodes.length} concepts read. <button type="button" class="essay-link" style="display:inline;--c:var(--l2)" data-view="you">See your map</button></p>`:""}
   <h3>Start with the six layer essays</h3><div class="legend">${LAYERS.map((L,i)=>`<span class="sw" style="--c:${lc(i)}"></span><span><button type="button" class="essay-link" style="--c:${lc(i)};margin:0;display:inline" data-essay="${i}">L${i} ${esc(L.n)} · ${L.rm} min</button><br>${esc(L.d)}</span>`).join("")}</div>
   ${hasPM()?`<p class="pm-introband"><button type="button" class="essay-link" style="display:inline;--c:var(--pm)" data-view="problems">Below L5: the problem map</button><br>${pmCount().toLocaleString("en-US")} LeetCode problems built from the ground up, each pinned to the technique it teaches and the concepts it uses.</p>`:""}
-  <p class="note">${DATA.nodes.length} concepts, ${DATA.edges.length} links, ${DATA.stats.refs} sources and about ${Math.round(DATA.stats.words/1000)}k words of reading. Versions checked as of October 2026. Dashed links are analogies rather than mechanisms. Press <span class="kbd">/</span> to search.</p></div>`;
+  <p class="note">${DATA.nodes.length} concepts, ${DATA.edges.length} links, ${DATA.stats.refs} sources and about ${Math.round(DATA.stats.words/1000)}k words of reading. Versions checked as of December 2026. Dashed links are analogies rather than mechanisms. Press <span class="kbd">/</span> to search.</p></div>`;
 }
 
 /* ---------------- tours ---------------- */
@@ -429,10 +429,10 @@ function reviewSummary(){
   const boxes = [1,2,3,4,5].map(b=>all.filter(v=>v[0]===b).length);
   return {all:all.length, due, boxes};
 }
-async function startReview(){ REV.q = dueCards().slice(0, 20); REV.done=0; REV.knew=0; return nextReview(); }
+async function startReview(){ REV.q = dueCards().slice(0, 20); REV.done=0; REV.knew=0; REV.missed=new Set(); return nextReview(); }
 async function nextReview(){
   const el = $("review"); if(!el) return;
-  if(!REV.q.length){ el.innerHTML = `<div class="rev-card"><p class="rev-meta">Session finished</p><p class="rev-q">${REV.done? `You reviewed ${REV.done} question${REV.done===1?"":"s"} and knew ${REV.knew}.` : "Nothing is due right now."}</p><div class="btnrow"><button type="button" class="btn" data-revstop>Close</button></div></div>`; return; }
+  if(!REV.q.length){ el.innerHTML = `<div class="rev-card"><p class="rev-meta">Session finished</p><p class="rev-q">${REV.done? `You reviewed ${REV.done} question${REV.done===1?"":"s"} and knew ${REV.knew}.` : "Nothing is due right now."}</p>${weakHTML([...(REV.missed||[])].filter(id=>N[id]), "Revisit what you missed. Where an idea below it is still unread, read that first: a missed question often means a missing foundation.")}<div class="btnrow"><button type="button" class="btn" data-revstop>Close</button></div></div>`; return; }
   const key = REV.q[0], [id, qi] = key.split("#"), r = await Store.read(id), item = (r.rd.quiz||[])[+qi];
   if(!item){ REV.q.shift(); return nextReview(); }
   const i = item.indexOf(" || "), box = Store.me.review[key][0];
@@ -448,6 +448,7 @@ async function gradeReview(knew){
   const c = REV.cur; if(!c) return;
   const box = Store.me.review[c.key][0], nb = knew ? Math.min(5, box+1) : 1;
   await Store.setReview(c.id, c.qi, nb, today(knew ? BOX_DAYS[nb] : 0));
+  if(!knew){ logMiss(c.id); REV.missed = REV.missed||new Set(); REV.missed.add(c.id); }
   REV.q.shift(); REV.done++; if(knew) REV.knew++; else if(!REV.q.includes(c.key)) REV.q.push(c.key);
   if(!knew && REV.q.filter(k=>k===c.key).length>1) REV.q.pop();
   return nextReview();
@@ -480,7 +481,8 @@ function renderYou(){
       <div class="card"><div class="big">${essays}<span style="font-size:15px;color:var(--muted)"> / 6</span></div><div class="lbl">layer essays read</div></div>
       <div class="card"><div class="big">${fmt(secs)}</div><div class="lbl">time spent reading · ${notes} note${notes===1?"":"s"} · ${me.bookmarks.length} saved</div></div>
     </div>
-    <h3 class="ysec">Review</h3>${reviewHTML()}
+    <h3 class="ysec">Reading goal</h3>${goalHTML("you")}
+    <h3 class="ysec">Review</h3>${reviewHTML()}${weakHTML(weakSpots(), "Weak spots: questions you missed that are still in the first review boxes.")}
     ${hasPM()?`<h3 class="ysec">Next problems</h3><div id="pm-next" class="pm-youbox"></div>`:""}
     <h3 style="font-family:var(--font-mono);font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);font-weight:500;margin:18px 0 8px">Depth reached, layer by layer</h3>
     ${LAYERS.map((L,i)=>{ const d=byLayer[i].filter(n=>readSet.has(n.id)).length; return `<div class="lprog" style="--c:${lc(i)}"><span><b>L${i}</b> ${esc(L.n)}</span><span class="track"><span class="fill" style="display:block;width:${Math.round(100*d/byLayer[i].length)}%"></span></span><span class="num">${d}/${byLayer[i].length}</span></div>`; }).join("")}
@@ -496,7 +498,7 @@ function renderYou(){
 
 /* ---------------- reader ---------------- */
 function refsHTML(refs){
-  return `<ul class="refs">${refs.map(r=>`<li><span class="rk">${esc(KIND[r.k]||r.k)}</span><span><a href="${esc(refURL(r))}" target="_blank" rel="noopener noreferrer">${esc(r.t)}</a>${r.u?"":`<span class="via">${r.k==="paper"?"via Scholar":"via search"}</span>`}<span class="rw">${esc(r.w)}</span></span></li>`).join("")}</ul>`;
+  return `<ul class="refs">${refs.map(r=>`<li><span class="rk">${esc(KIND[r.k]||r.k)}</span><span><a href="${esc(refURL(r))}" target="_blank" rel="noopener noreferrer">${esc(r.t)}</a>${r.u?"":`<span class="via">${r.k==="paper"?"via Scholar":"via search"}</span>`}<span class="rw">${esc(r.w)}</span>${r.n?`<span class="rn">${esc(r.n)}</span>`:""}</span></li>`).join("")}</ul>`;
 }
 /* ---------- rich text (web/rich.js, content/FORMAT.md) ---------- */
 const RI = (t, o) => RICH ? RICH.inline(t, Object.assign({blocks:false}, o)) : esc(t);
@@ -747,6 +749,59 @@ async function fillNotes(id){
   box.innerHTML = list.map(n=>`<div class="note">${esc(n.body)}<div class="nm"><span>${esc((n.updated_at||n.created_at||"").replace("T"," "))}</span><button type="button" data-delnote="${n.id}">Delete</button></div></div>`).join("") +
     `<label for="nt" style="position:absolute;left:-9999px">New note</label><textarea id="nt" placeholder="What did you learn? What will you try? Notes are ${STANDALONE?"saved in this browser":"saved in your local database"}."></textarea><div><button type="button" class="btn primary" data-addnote="${id}">Save note</button></div>`;
 }
+/* ---------- learner model: reading goal, review misses (kept in this browser) ---------- */
+const GOALS = {learn:"Learning the idea", interview:"Interview prep", work:"Using it at work"};
+const lsGet = (k, d) => { try{ const v = localStorage.getItem(k); return v==null ? d : JSON.parse(v); }catch(e){ return d; } };
+const lsSet = (k, v) => { try{ localStorage.setItem(k, JSON.stringify(v)); }catch(e){} };
+const getGoal = () => { const g = lsGet("dts-goal", "learn"); return GOALS[g] ? g : "learn"; };
+// section order for each goal; any section not listed keeps its place at the end in default order
+const ORDER = {
+  learn:     ["value","terms","history","intuition","how","watch","apat","example","case","stands","mistakes","tradeoffs","friction","practice","interview","designs","quiz","handson","problems","built","side","deeper"],
+  interview: ["value","terms","intuition","how","watch","interview","designs","tradeoffs","mistakes","quiz","example","case","apat","stands","friction","history","practice","handson","problems","built","side","deeper"],
+  work:      ["value","terms","intuition","how","watch","apat","case","practice","tradeoffs","friction","mistakes","example","designs","handson","history","stands","interview","quiz","problems","built","side","deeper"],
+};
+function goalHTML(where){
+  const g = getGoal();
+  return `<div class="goal" role="group" aria-label="What are you reading for?"><span class="goal-l">Reading for</span>${Object.entries(GOALS).map(([k,t])=>`<button type="button" class="goal-b${k===g?" on":""}" data-goal="${k}" aria-pressed="${k===g}">${t}</button>`).join("")}${where==="you"?`<span class="goal-n">Changes the order of sections in every read.</span>`:""}</div>`;
+}
+const missLog = () => lsGet("dts-miss", {});
+function logMiss(id){ const m = missLog(); m[id] = (m[id]||0) + 1; lsSet("dts-miss", m); }
+function firstUnreadBelow(id){ const e = N[id].kids.find(e=>e.k==="builds" && Store.status(e.t)!=="read"); return e ? e.t : null; }
+function weakSpots(){
+  const m = missLog(), rv = Store.me.review||{};
+  return Object.keys(m).filter(id=>N[id] && Object.entries(rv).some(([k,v])=>k.startsWith(id+"#") && v[0]<=2)).sort((a,b)=>m[b]-m[a]).slice(0,5);
+}
+function weakHTML(ids, intro){
+  if(!ids.length) return "";
+  return `<div class="weak"><p class="weak-h">${intro}</p>${ids.map(id=>{ const b = firstUnreadBelow(id), n = N[id];
+    return `<div class="weak-r"><button type="button" class="essay-link" style="--c:${lc(n.l)}" data-read="${id}">${esc(n.label)}</button>${b?`<span class="weak-b">· read first: <button type="button" class="essay-link" style="--c:${lc(N[b].l)}" data-read="${b}">${esc(N[b].label)}</button></span>`:""}</div>`; }).join("")}</div>`;
+}
+/* ---------- reading aids: prerequisites, predict first, quick check, case studies, designs ---------- */
+function prereqHTML(downs){
+  if(!downs.length) return "";
+  const miss = downs.filter(e=>Store.status(e.t)!=="read"), done = downs.length - miss.length;
+  if(!miss.length) return `<p class="prereq-ok">You have read all ${downs.length} ideas this one stands on directly.</p>`;
+  return `<div class="prereq"><p class="prereq-h">Read first if these are new to you <span class="mono">${done} of ${downs.length} read</span></p><div class="prereq-l">${miss.slice(0,3).map(e=>{const m=N[e.t]; return `<button type="button" class="prereq-i" style="--c:${lc(m.l)}" data-read="${m.id}"><span class="nt">${esc(m.label)} <span class="mono">L${m.l} · ${m.rm} min</span></span><span class="nr">${esc(e.r||m.m)}</span></button>`;}).join("")}</div></div>`;
+}
+const qParts = q => { const i = q.indexOf(" || "); return [q.slice(0,i), q.slice(i+4)]; };
+function predictHTML(quiz){
+  if(!quiz || !quiz.length) return "";
+  return `<div class="predict"><p class="predict-h">Before you read: guess first</p><p class="predict-q">${RI(qParts(quiz[0])[0])}</p><p class="predict-n">Make a guess, even a rough one. A guess made before reading helps you remember the answer when you meet it below.</p></div>`;
+}
+function checkpointHTML(quiz){
+  if(!quiz || quiz.length < 2) return "";
+  return `<div class="checkpoint"><p class="cp-h">Quick check</p><p class="predict-n">Answer from memory before you scroll on. Recalling an idea right after reading it fixes it far better than reading it again.</p><ol class="quiz">${quiz.slice(0,2).map(q=>{const [a,b]=qParts(q); return `<li><details><summary>${RI(a)}</summary>${RP(b)}</details></li>`;}).join("")}</ol></div>`;
+}
+function casesHTML(list){
+  return `<p class="stand-sum">Real systems, from the company's own write-up. Read the problem, guess what you would build, then open the rest.</p>` + list.map(c=>{
+    const [org, yr, t, prob, built, res, lesson, u] = c.split(" | ").map(x=>x.trim());
+    return `<div class="case"><p class="case-m"><span class="case-org">${esc(org)}</span><span class="mono">${esc(yr)}</span></p><h3 class="case-t">${RI(t)}</h3><p><b>The problem.</b> ${RI(prob)}</p><details class="case-d"><summary>What they built and what happened</summary><p><b>What they built.</b> ${RI(built)}</p><p><b>The result.</b> ${RI(res)}</p><p class="case-l"><b>The lesson.</b> ${RI(lesson)}</p><p class="case-src"><a href="${esc(u)}" target="_blank" rel="noopener noreferrer">Read the source ↗</a></p></details></div>`;
+  }).join("");
+}
+function designsHTML(id){
+  const list = USES[id]||[];
+  return `<p class="stand-sum">System design questions where ${esc(N[id].label)} is one of the parts. Applying an idea to a new problem is the best test that you understand it.</p><div class="rd-next">${list.map(did=>{const d=DES[did]; return `<button type="button" class="ncard" data-design="${did}"><span class="nk">${esc(d.category||"")}${d.level?" · "+esc(d.level):""}${d.rm?" · "+d.rm+" min":""}</span><span class="nt">${esc(d.title)}</span></button>`;}).join("")}</div>`;
+}
 const pmPins = id => { const c = hasPM() && (PMS().concepts||{})[id]; return c ? c[0]+c[1] : 0; };
 function nodeRead(n, r, ctx){
   const rd = r.rd, downs = n.kids.filter(e=>e.k==="builds"), insp = n.kids.filter(e=>e.k==="inspired");
@@ -757,33 +812,38 @@ function nodeRead(n, r, ctx){
   h += actionsHTML(n.id, lc(n.l));
   if(ctx) h += `<div class="rd-ctx"><b>${esc(ctx.k)}</b>${RI(ctx.t)}</div>`;
   h += ladderHTML(n);
-  if(USES[n.id]) h += `<p class="ladder-cap">Appears in design questions: ${USES[n.id].map(did=>`<button type="button" class="essay-link" style="display:inline;--c:${lc(n.l)}" data-design="${did}">${esc(DES[did].title)}</button>`).join(", ")}.</p>`;
   if(TAUGHT[n.id]) h += `<p class="ladder-cap">Taught in ${taughtBy(n.id).map(([x, codes])=>`${esc(x.short)} ${codes.map(code=>`<button type="button" class="essay-link" style="display:inline;--c:${lc(n.l)}" data-course="${esc(code)}">${esc(courseShort(code))}</button>`).join(", ")}`).join("; ")}.</p>`;
-  const toc = [["value","Why it exists"],rd.terms&&["terms","Key terms"],rd.history&&["history","How we got here"],["how","How it works"],(r.scenes||[]).length&&["watch","Watch it work"],(r.patterns||[]).length&&["apat","Architecture patterns"],rd.example&&["example","A worked example"],downs.length&&["stands","What it stands on"],["intuition","Why it makes sense"],rd.mistakes&&["mistakes","Common misunderstandings"],rd.tradeoffs&&["tradeoffs","It depends: trade-offs"],["friction","Where it still hurts"],rd.practice&&["practice","In practice"],rd.interview&&["interview","In the interview"],rd.quiz&&["quiz","Check yourself"],(r.handson||[]).length&&["handson","Practice it yourself"],pmPins(n.id)&&["problems","Problems that use this"],ups.length&&["built","What's built on it"],n.side.length&&["side","Neighbours"],["deeper","Go deeper"],["notes","Notes"]].filter(Boolean);
-  h += `<nav class="toc" aria-label="Sections">${toc.map(([id,t])=>`<a href="#rs-${id}" data-jump="rs-${id}">${t}</a>`).join("")}</nav>`;
+  h += prereqHTML(downs);
+  h += goalHTML("read");
+  const B = {
+    value:    ["Why it exists", ()=>P(rd.value,"lead")],
+    terms:    rd.terms && ["Key terms", ()=>termsHTML(rd.terms)],
+    history:  rd.history && ["How we got here", ()=>P(rd.history)],
+    intuition:["Why it makes sense", ()=>(rd.intuition&&rd.intuition.length?RP(rd.intuition[0], {cls:"rd-quote", noCallout:true})+P(rd.intuition.slice(1)):"")],
+    how:      ["How it works", ()=>predictHTML(rd.quiz) + P(rd.how) + diagramHTML(rd.diagram) + animHTML(rd.animation) + checkpointHTML(rd.quiz)],
+    watch:    (r.scenes||[]).length && ["Watch it work", ()=>watchHTML(n.id, r.scenes)],
+    apat:     (r.patterns||[]).length && ["Architecture patterns", ()=>patternsHTML(n.id, r.patterns), r.patterns.length+" pattern"+(r.patterns.length===1?"":"s")],
+    example:  rd.example && ["A worked example", ()=>exampleHTML(rd.example)],
+    case:     rd.case && ["Case studies", ()=>casesHTML(rd.case), rd.case.length+" real system"+(rd.case.length===1?"":"s")],
+    stands:   (downs.length||insp.length) && ["What it stands on", ()=>`<p class="stand-sum">${esc(n.label)} rests directly on ${downs.length} idea${downs.length===1?"":"s"}. Counting everything beneath those, it stands on ${tot} concepts across ${lays.length} layer${lays.length===1?"":"s"} (${lays.map(l=>"L"+l).join(", ")}). Each line says what that lower layer contributes.</p>` +
+      groupByLayer(downs,"t") + (insp.length?`<div class="sgrp" style="--c:var(--muted)"><div class="sh"><span class="sw"></span>Borrowed ideas (analogies, not mechanisms)</div>${insp.map(e=>srow(e.t,e.r,true)).join("")}</div>`:"")],
+    mistakes: rd.mistakes && ["Common misunderstandings", ()=>mistakesHTML(rd.mistakes)],
+    tradeoffs:rd.tradeoffs && ["It depends: trade-offs", ()=>tradeoffsHTML(rd.tradeoffs)],
+    friction: ["Where it still hurts", ()=>P(rd.friction)],
+    practice: rd.practice && ["In practice", ()=>P(rd.practice)],
+    interview:rd.interview && ["In the interview", ()=>qaHTML(rd.interview, "Questions a staff-level interviewer asks about this. Say your answer out loud first, then open it to compare."), "Staff level"],
+    designs:  USES[n.id] && ["Use it in a design", ()=>designsHTML(n.id), USES[n.id].length+" question"+(USES[n.id].length===1?"":"s")],
+    quiz:     rd.quiz && ["Check yourself", ()=>quizHTML(rd.quiz, n.id)],
+    handson:  (r.handson||[]).length && ["Practice it yourself", ()=>handsonHTML(r.handson), r.handson.length+" link"+(r.handson.length===1?"":"s")],
+    problems: pmPins(n.id) && ["Problems that use this", ()=>`<div class="pm-pins" data-pmpins="${n.id}"><p class="empty">Loading the problem map…</p></div>`, pmPins(n.id).toLocaleString("en-US")+" problems"],
+    built:    ups.length && ["What's built on it", ()=>`<p class="stand-sum">${ups.length} concept${ups.length===1?"":"s"} use ${esc(n.label)} directly.</p>` + groupByLayer(ups,"s")],
+    side:     n.side.length && ["Neighbours", ()=>n.side.map(s=>srow(s.o, s.r, false, SIDE[s.t]||s.t)).join("")],
+    deeper:   ["Go deeper", ()=>refsHTML(r.refs)],
+  };
+  const order = ORDER[getGoal()].concat(ORDER.learn).filter((k,i,a)=>a.indexOf(k)===i && B[k]);
+  h += `<nav class="toc" aria-label="Sections">${order.map(k=>`<a href="#rs-${k}" data-jump="rs-${k}">${B[k][0]}</a>`).join("")}<a href="#rs-notes" data-jump="rs-notes">Notes</a></nav>`;
   let no=0; const NO=()=>String(++no).padStart(2,"0");
-  h += sec("value", NO(), "Why it exists", P(rd.value,"lead"));
-  if(rd.terms) h += sec("terms", NO(), "Key terms", termsHTML(rd.terms));
-  if(rd.history) h += sec("history", NO(), "How we got here", P(rd.history));
-  h += sec("how", NO(), "How it works", P(rd.how) + diagramHTML(rd.diagram) + animHTML(rd.animation));
-  if((r.scenes||[]).length) h += sec("watch", NO(), "Watch it work", watchHTML(n.id, r.scenes));
-  if((r.patterns||[]).length) h += sec("apat", NO(), "Architecture patterns", patternsHTML(n.id, r.patterns), r.patterns.length+" pattern"+(r.patterns.length===1?"":"s"));
-  if(rd.example) h += sec("example", NO(), "A worked example", exampleHTML(rd.example));
-  if(downs.length||insp.length) h += sec("stands", NO(), "What it stands on",
-    `<p class="stand-sum">${esc(n.label)} rests directly on ${downs.length} idea${downs.length===1?"":"s"}. Counting everything beneath those, it stands on ${tot} concepts across ${lays.length} layer${lays.length===1?"":"s"} (${lays.map(l=>"L"+l).join(", ")}). Each line says what that lower layer contributes.</p>` +
-    groupByLayer(downs,"t") + (insp.length?`<div class="sgrp" style="--c:var(--muted)"><div class="sh"><span class="sw"></span>Borrowed ideas (analogies, not mechanisms)</div>${insp.map(e=>srow(e.t,e.r,true)).join("")}</div>`:""));
-  h += sec("intuition", NO(), "Why it makes sense", (rd.intuition&&rd.intuition.length?RP(rd.intuition[0], {cls:"rd-quote", noCallout:true})+P(rd.intuition.slice(1)):""));
-  if(rd.mistakes) h += sec("mistakes", NO(), "Common misunderstandings", mistakesHTML(rd.mistakes));
-  if(rd.tradeoffs) h += sec("tradeoffs", NO(), "It depends: trade-offs", tradeoffsHTML(rd.tradeoffs));
-  h += sec("friction", NO(), "Where it still hurts", P(rd.friction));
-  if(rd.practice) h += sec("practice", NO(), "In practice", P(rd.practice));
-  if(rd.interview) h += sec("interview", NO(), "In the interview", qaHTML(rd.interview, "Questions a staff-level interviewer asks about this. Say your answer out loud first, then open it to compare."), "Staff level");
-  if(rd.quiz) h += sec("quiz", NO(), "Check yourself", quizHTML(rd.quiz, n.id));
-  if((r.handson||[]).length) h += sec("handson", NO(), "Practice it yourself", handsonHTML(r.handson), r.handson.length+" link"+(r.handson.length===1?"":"s"));
-  if(pmPins(n.id)) h += sec("problems", NO(), "Problems that use this", `<div class="pm-pins" data-pmpins="${n.id}"><p class="empty">Loading the problem map…</p></div>`, pmPins(n.id).toLocaleString("en-US")+" problems");
-  if(ups.length) h += sec("built", NO(), "What's built on it", `<p class="stand-sum">${ups.length} concept${ups.length===1?"":"s"} use ${esc(n.label)} directly.</p>` + groupByLayer(ups,"s"));
-  if(n.side.length) h += sec("side", NO(), "Neighbours", n.side.map(s=>srow(s.o, s.r, false, SIDE[s.t]||s.t)).join(""));
-  h += sec("deeper", NO(), "Go deeper", refsHTML(r.refs));
+  order.forEach(k=>{ const [title, body, tag] = B[k]; h += sec(k, NO(), title, body(), tag); });
   h += notesSec(n.id, NO());
   if(downs.length) h += sec("down", "↓", "Read one layer down", `<div class="rd-next">${downs.map(e=>{const m=N[e.t]; return `<button type="button" class="ncard" style="--c:${lc(m.l)}" data-read="${m.id}"><span class="nk">L${m.l} · ${m.rm} min ${markHTML(m.id)}</span><span class="nt">${esc(m.label)}</span><span class="nr">${esc(m.m)}</span></button>`;}).join("")}</div>`);
   return h;
@@ -947,7 +1007,7 @@ async function renderReader(){
     else { col="var(--fg)"; title="Reading list"; mins=null; await Promise.all(c.ids.map(id=>Store.read(id))); if(R.cur!==c) return; body = pathRead(c.ids); }
   } catch(e){ body = `<p class="empty">Could not load this read: ${esc(e.message)}</p>`; }
   el.style.setProperty("--c", col);
-  el.innerHTML = `<div class="rd-bar"><button type="button" class="btn" data-rback>${R.hist.length?"← Back":"← Close"}</button><span class="rt"><span class="rt-t">${esc(title)}</span>${mins?`<span class="mono">${mins} min</span>`:""}<span class="rd-cur" id="rcur" aria-hidden="true"></span></span>${c.type==="node"?`<button type="button" class="btn" data-rmap="${c.id}">Show in map</button>`:""}<button type="button" class="btn" data-rclose aria-label="Close reader">✕</button><span class="rd-prog" id="rprog"></span></div><article class="rd-wrap">${body}<p class="foot">${DATA.nodes.length} concepts, ${DATA.stats.refs} sources and about ${Math.round(DATA.stats.words/1000)}k words of reading in this map. Links marked "via Scholar" or "via search" open a search for that title. Facts checked as of October 2026.</p></article>`;
+  el.innerHTML = `<div class="rd-bar"><button type="button" class="btn" data-rback>${R.hist.length?"← Back":"← Close"}</button><span class="rt"><span class="rt-t">${esc(title)}</span>${mins?`<span class="mono">${mins} min</span>`:""}<span class="rd-cur" id="rcur" aria-hidden="true"></span></span>${c.type==="node"?`<button type="button" class="btn" data-rmap="${c.id}">Show in map</button>`:""}<button type="button" class="btn" data-rclose aria-label="Close reader">✕</button><span class="rd-prog" id="rprog"></span></div><article class="rd-wrap">${body}<p class="foot">${DATA.nodes.length} concepts, ${DATA.stats.refs} sources and about ${Math.round(DATA.stats.words/1000)}k words of reading in this map. Links marked "via Scholar" or "via search" open a search for that title. Facts checked as of December 2026.</p></article>`;
   el.scrollTop = 0; updProg();
   const h1 = el.querySelector("h1"); if(h1){ h1.tabIndex=-1; try{ h1.focus({preventScroll:true}); }catch(e){} }
   const id = curId(); if(id) fillNotes(id);
@@ -1040,6 +1100,7 @@ document.addEventListener("click", async e=>{
     if(d.dstudy){ const ds=DES[d.dstudy], ids=ds.concepts.filter(id=>N[id]); return openRead({type:"node", id:ids[0]}, {seq:{name:ds.title, ids}}); }
     if(d.rclose!==undefined) return closeRead();
     if(d.rback!==undefined) return backRead();
+    if(d.goal){ lsSet("dts-goal", d.goal); toast("Reading for: " + GOALS[d.goal]); if(R.open){ const y = $("reader").scrollTop; await renderReader(); $("reader").scrollTop = y; } else renderYou(); return; }
     if(d.markread){ const on = Store.status(d.markread)==="read"; await Store.setProgress(d.markread, on?"reading":"read"); toast(on?"Marked as not read":"Marked as read"); return refreshMarks(); }
     if(d.bookmark){ const on = await Store.toggleBookmark(d.bookmark); toast(on?"Saved":"Removed from saved"); return refreshMarks(); }
     if(d.addnote){ const t=$("nt"); const v=(t&&t.value||"").trim(); if(!v) return toast("Write something first"); await Store.addNote(d.addnote, v); toast("Note saved"); fillNotes(d.addnote); return refreshMarks(); }

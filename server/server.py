@@ -40,7 +40,7 @@ CONTENT_DB = os.environ.get("DTS_CONTENT_DB") or os.path.join(ROOT, "data", "con
 USER_DB = os.environ.get("DTS_USER_DB") or os.path.join(ROOT, "data", "user.db")
 MAX_BODY = 64 * 1024
 # same order as tools/kg.py SECTIONS (reading order)
-SECTIONS = ("value", "terms", "history", "how", "diagram", "animation", "example", "intuition", "mistakes", "tradeoffs", "friction",
+SECTIONS = ("value", "terms", "history", "how", "diagram", "animation", "example", "case", "intuition", "mistakes", "tradeoffs", "friction",
             "practice", "interview", "quiz")
 DESIGN_SECTIONS = ("summary", "requirements", "estimates", "api", "datamodel", "design", "diagram", "animation", "deepdive",
                    "tradeoffs", "failures", "evolution", "followups")
@@ -85,8 +85,8 @@ class Content:
         paras, refs = {}, {}
         for r in db.execute("SELECT owner, section, text FROM paragraphs ORDER BY owner, section, ord"):
             paras.setdefault(r["owner"], {}).setdefault(r["section"], []).append(r["text"])
-        for r in db.execute("SELECT owner, kind, title, who, url FROM sources ORDER BY owner, ord"):
-            refs.setdefault(r["owner"], []).append(dict(k=r["kind"], t=r["title"], w=r["who"], u=r["url"]))
+        for r in db.execute("SELECT owner, kind, title, who, url, note FROM sources ORDER BY owner, ord"):
+            refs.setdefault(r["owner"], []).append(dict(k=r["kind"], t=r["title"], w=r["who"], u=r["url"], **({"n": r["note"]} if r["note"] else {})))
         def ordered(d): return {s: d[s] for s in SECTIONS if s in d}
         self.reads, nodes = {}, []
         for r in db.execute("SELECT * FROM nodes ORDER BY ord"):
@@ -119,8 +119,8 @@ class Content:
             dp, ds = {}, {}
             for r in db.execute("SELECT design_id, section, text FROM design_paragraphs ORDER BY design_id, section, ord"):
                 dp.setdefault(r[0], {}).setdefault(r[1], []).append(r[2])
-            for r in db.execute("SELECT design_id, kind, title, who, url FROM design_sources ORDER BY design_id, ord"):
-                ds.setdefault(r[0], []).append(dict(k=r[1], t=r[2], w=r[3], u=r[4]))
+            for r in db.execute("SELECT design_id, kind, title, who, url, note FROM design_sources ORDER BY design_id, ord"):
+                ds.setdefault(r[0], []).append(dict(k=r[1], t=r[2], w=r[3], u=r[4], **({"n": r[5]} if r[5] else {})))
             for r in db.execute("SELECT * FROM designs ORDER BY ord").fetchall():
                 rd = {s_: dp[r["id"]][s_] for s_ in DESIGN_SECTIONS if s_ in dp.get(r["id"], {})}
                 base = dict(id=r["id"], title=r["title"], category=r["category"], level=r["level"], concepts=[c for c in r["concepts"].split(",") if c],

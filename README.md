@@ -15,6 +15,10 @@ Reads can also have **It depends: trade-offs**, **In the interview** (staff-leve
 
 Many concepts also have **Watch it work**: animated SVG scenes (from `content/anim/*.json`) placed right after How it works, with tabs when there are several. Messages travel as dots between machines (a lost packet stops halfway with an X), boxes change state, move, appear and disappear. Controls: Back, Play/Pause, Next, Restart, speed 0.5× / 1× / 2×, "step k of n" and a caption; Left / Right / Space / Home / End when the scene has focus. Back rebuilds the exact earlier state; with reduced motion each step jumps to its end state. On a phone the drawing fits the width, and **Zoom in** shows it larger inside its own scrolling frame. If an Algorithms visualizer covers the concept, the section links to it ("Try it yourself").
 
+**How a read teaches (v11).** Before "How it works" the read asks one question to guess first; right after it, a two-question **quick check** asks you to recall what you just read; the full five questions stay in **Check yourself** and join your spaced review deck when you mark the read as read. "Why it makes sense" (the analogy) now comes before the mechanism. **Case studies** show real systems from the company's own write-up: the problem first, then (when you open it) what they built, the measured result and the lesson. **Use it in a design** lists the system design questions that use the concept, and sources can carry a short note on why to read them and how long they take.
+
+**What the app learns about you.** It already stores what you read, your reading time, notes and review results. A read now lists, at the top, the ideas it stands on that you have not read yet. A **reading goal** (Learning the idea, Interview prep, Using it at work; set in a read or in the You tab) changes the order of sections in every read. Questions you miss in review are remembered: the session summary and the You tab list these weak spots, each with the first unread idea below it to read first.
+
 Tabs:
 
 - **Tours**: complete descents; "What happens when…" journeys come first.

@@ -8,7 +8,8 @@ Source files (plain text, easy to diff and edit):
   content/graph/tours.txt    "## Title | subtitle", then "node_id | narrative"
   content/reads/*.txt        "@@ id" then section lines:  value: / history: / how: / intuition: / friction: / practice:
                              lines without a key continue the previous section as a new paragraph
-                             ref: kind | title | who, year | url (url optional)
+                             ref: kind | title | who, year | url | note   (url and note optional; note = why to read it, ~time)
+                             case: org | year | title | problem | what they built | result | lesson | source url   (one line each)
                              terms: "Term — definition" per line;  quiz: "question || answer" per line
                              diagram: preformatted lines (leading spaces kept, max 72 columns)
                              mistakes: one misunderstanding per paragraph
@@ -23,9 +24,10 @@ import glob, os, re
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REQUIRED = ("value", "how", "intuition", "friction")
-OPTIONAL = ("terms", "history", "diagram", "animation", "example", "mistakes", "tradeoffs", "practice", "interview", "quiz")
-SECTIONS = ("value", "terms", "history", "how", "diagram", "animation", "example", "intuition", "mistakes", "tradeoffs", "friction",
+OPTIONAL = ("terms", "history", "diagram", "animation", "example", "case", "mistakes", "tradeoffs", "practice", "interview", "quiz")
+SECTIONS = ("value", "terms", "history", "how", "diagram", "animation", "example", "case", "intuition", "mistakes", "tradeoffs", "friction",
             "practice", "interview", "quiz")
+CASE_FIELDS = ("org", "year", "title", "problem", "built", "result", "lesson", "url")   # case: one line, 8 fields joined by " | "
 RAW = ("diagram", "animation")          # sections whose lines are kept as drawn (leading spaces matter)
 QA = ("quiz", "interview", "followups") # sections made of "question || answer" lines
 SEC_RE = re.compile(r"^(" + "|".join(SECTIONS) + r"|ref):\s*(.*)$")
@@ -71,7 +73,7 @@ CODE_LANGS = {"sql", "python", "scala", "java", "js", "ts", "go", "rust", "c", "
 LANG_ALIAS = {"py": "python", "javascript": "js", "typescript": "ts", "sh": "bash", "shell": "bash", "console": "bash",
               "yml": "yaml", "cpp": "c", "c++": "c", "kotlin": "java", "": "text", "txt": "text", "plain": "text"}
 CODE = "\x00code:"            # marks a collapsed fenced block in the line stream (never in real content)
-NO_CODE = ("terms",) + ("quiz", "interview", "followups")
+NO_CODE = ("terms", "case") + ("quiz", "interview", "followups")
 
 
 def _rich_stream(items, errs, width=72):
@@ -179,7 +181,8 @@ def load_designs(nodes, errs, extra=()):
                 p = [x.strip() for x in val.split("|")]
                 while len(p) < 4: p.append("")
                 if p[0] not in REF_KINDS: errs.append(f"{where} unknown ref kind {p[0]!r}")
-                cur["refs"].append(dict(k=p[0], t=p[1], w=p[2], u="|".join(p[3:]).strip())); continue
+                note = " | ".join(p[4:]).strip()
+                cur["refs"].append(dict(k=p[0], t=p[1], w=p[2], u=p[3], **({"n": note} if note else {}))); continue
             sec = key
             if val:
                 for t in split_display(val): check_rich(t, where, errs); cur["rd"][sec].append(t)
@@ -361,11 +364,11 @@ def load(root=None, extra=(), extra_designs=()):
         if m and m.group(1) == "ref":
             p = [x.strip() for x in m.group(2).split("|")]
             while len(p) < 4: p.append("")
-            kind, title, who, url = p[0], p[1], p[2], "|".join(p[3:]).strip()
+            kind, title, who, url, note = p[0], p[1], p[2], p[3], " | ".join(p[4:]).strip()
             if kind not in REF_KINDS: errs.append(f"{where} unknown ref kind {kind!r}")
             if not title: errs.append(f"{where} empty ref title")
             if url and not url.startswith("http"): errs.append(f"{where} bad url {url!r}")
-            rd["refs"].append(dict(k=kind, t=title, w=who, u=url)); continue
+            rd["refs"].append(dict(k=kind, t=title, w=who, u=url, **({"n": note} if note else {}))); continue
         if m:
             sec = m.group(1)
             if m.group(2):
@@ -394,6 +397,10 @@ def load(root=None, extra=(), extra_designs=()):
         if not r["refs"]: errs.append(f"read {k} has no sources")
         for t in r["rd"]["terms"]:
             if TERM_SEP not in t: errs.append(f"read {k}: term line needs ' — ': {t[:50]!r}")
+        for c in r["rd"].get("case", []):
+            f_ = [x.strip() for x in c.split(" | ")]
+            if len(f_) != len(CASE_FIELDS) or not all(f_[:7]): errs.append(f"read {k}: case line needs {len(CASE_FIELDS)} fields joined by ' | ' ({', '.join(CASE_FIELDS)}): {c[:60]!r}")
+            elif not f_[7].startswith("http"): errs.append(f"read {k}: case source must be a URL: {f_[7][:60]!r}")
         for qs in QA:
             for q in r["rd"].get(qs, []):
                 if q.count(QUIZ_SEP) != 1: errs.append(f"read {k}: {qs} line needs one ' || ': {q[:50]!r}")

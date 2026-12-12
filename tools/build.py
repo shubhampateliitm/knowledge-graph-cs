@@ -30,7 +30,7 @@ CREATE TABLE nodes (
 CREATE INDEX nodes_layer ON nodes(layer, category);
 -- owner is a node id or a layer essay id ('L0'..'L5')
 CREATE TABLE paragraphs (owner TEXT NOT NULL, section TEXT NOT NULL, ord INTEGER NOT NULL, text TEXT NOT NULL, PRIMARY KEY (owner, section, ord));
-CREATE TABLE sources (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, ord INTEGER NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, who TEXT NOT NULL, url TEXT NOT NULL, work_key TEXT NOT NULL);
+CREATE TABLE sources (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, ord INTEGER NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, who TEXT NOT NULL, url TEXT NOT NULL, work_key TEXT NOT NULL, note TEXT NOT NULL DEFAULT '');
 CREATE INDEX sources_owner ON sources(owner, ord);
 CREATE INDEX sources_work ON sources(work_key);
 CREATE TABLE edges (src TEXT NOT NULL REFERENCES nodes(id), dst TEXT NOT NULL REFERENCES nodes(id), kind TEXT NOT NULL CHECK (kind IN ('builds','inspired')), reason TEXT NOT NULL, PRIMARY KEY (src, dst));
@@ -48,7 +48,7 @@ CREATE INDEX course_concepts_node ON course_concepts(node_id);
 CREATE TABLE designs (id TEXT PRIMARY KEY, title TEXT NOT NULL, category TEXT NOT NULL, level TEXT NOT NULL, concepts TEXT NOT NULL,
   words INTEGER NOT NULL, read_min INTEGER NOT NULL, ord INTEGER NOT NULL);
 CREATE TABLE design_paragraphs (design_id TEXT NOT NULL REFERENCES designs(id), section TEXT NOT NULL, ord INTEGER NOT NULL, text TEXT NOT NULL, PRIMARY KEY (design_id, section, ord));
-CREATE TABLE design_sources (design_id TEXT NOT NULL REFERENCES designs(id), ord INTEGER NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, who TEXT NOT NULL, url TEXT NOT NULL, PRIMARY KEY (design_id, ord));
+CREATE TABLE design_sources (design_id TEXT NOT NULL REFERENCES designs(id), ord INTEGER NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, who TEXT NOT NULL, url TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', PRIMARY KEY (design_id, ord));
 -- practice problems: one JSON object per row (statement, tests, starter, solution, ...), in file order
 CREATE TABLE practice (id TEXT PRIMARY KEY, ord INTEGER NOT NULL, pattern TEXT NOT NULL, difficulty TEXT NOT NULL, body TEXT NOT NULL);
 -- pattern templates (content/practice/templates.json): one JSON object per pattern name, in file order
@@ -82,7 +82,7 @@ def write_db(data, path):
     db = sqlite3.connect(tmp)
     db.executescript(SCHEMA)
     st = data["stats"]
-    db.executemany("INSERT INTO meta VALUES (?,?)", [("built_at", time.strftime("%Y-%m-%dT%H:%M:%S")), ("stats", json.dumps(st)), ("as_of", "October 2026")])
+    db.executemany("INSERT INTO meta VALUES (?,?)", [("built_at", time.strftime("%Y-%m-%dT%H:%M:%S")), ("stats", json.dumps(st)), ("as_of", "December 2026")])
     for r in data["layers"]:
         db.execute("INSERT INTO layers VALUES (?,?,?,?,?)", (r["l"], r["n"], r["d"], r["rm"], r["w"]))
     def owner_rows(owner, r):
@@ -95,8 +95,8 @@ def write_db(data, path):
     for x in data.get("patterns", []): pats.setdefault(x["concept"], []).append(x)
     for owner, r in owners:
         db.executemany("INSERT INTO paragraphs VALUES (?,?,?,?)", owner_rows(owner, r))
-        db.executemany("INSERT INTO sources (owner, ord, kind, title, who, url, work_key) VALUES (?,?,?,?,?,?,?)",
-                       [(owner, j, x["k"], x["t"], x["w"], x["u"], work_key(x)) for j, x in enumerate(r["refs"])])
+        db.executemany("INSERT INTO sources (owner, ord, kind, title, who, url, work_key, note) VALUES (?,?,?,?,?,?,?,?)",
+                       [(owner, j, x["k"], x["t"], x["w"], x["u"], work_key(x), x.get("n", "")) for j, x in enumerate(r["refs"])])
         label = r.get("label") or r.get("n"); mech = r.get("m") or r.get("d")
         ptext = [" ".join([x["title"], x["when"]] + x["how"] + [x["used"]]) for x in pats.get(owner, [])]
         db.execute("INSERT INTO search VALUES (?,?,?,?)", (owner, label, mech, "\n".join([p for ps in r["rd"].values() for p in ps] + ptext)))
@@ -116,7 +116,7 @@ def write_db(data, path):
     for i, d in enumerate(data["designs"]):
         db.execute("INSERT INTO designs VALUES (?,?,?,?,?,?,?,?)", (d["id"], d["title"], d["category"], d["level"], ",".join(d["concepts"]), d["w"], d["rm"], i))
         db.executemany("INSERT INTO design_paragraphs VALUES (?,?,?,?)", [(d["id"], sec, j, p) for sec, ps in d["rd"].items() for j, p in enumerate(ps)])
-        db.executemany("INSERT INTO design_sources VALUES (?,?,?,?,?,?)", [(d["id"], j, x["k"], x["t"], x["w"], x["u"]) for j, x in enumerate(d["refs"])])
+        db.executemany("INSERT INTO design_sources VALUES (?,?,?,?,?,?,?)", [(d["id"], j, x["k"], x["t"], x["w"], x["u"], x.get("n", "")) for j, x in enumerate(d["refs"])])
         db.execute("INSERT INTO search VALUES (?,?,?,?)", ("design/" + d["id"], d["title"], d["category"] + " · " + (d["rd"].get("summary") or [""])[0],
                                                            "\n".join(p for sec, ps in d["rd"].items() if sec not in ("diagram", "animation") for p in ps)))
     for i, p in enumerate(data["practice"]):

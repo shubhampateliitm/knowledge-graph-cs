@@ -59,7 +59,7 @@ ref: kind | Title | Authors or org, year | https://url-if-verified
 
 Rules:
 - A section starts with `key: text` at the start of a line. Keys: value, terms, history, how, diagram, example,
-  intuition, mistakes, friction, practice, quiz, ref. Each line after it, until the next key, is a new paragraph.
+  case, intuition, mistakes, friction, practice, quiz, ref. Each line after it, until the next key, is a new paragraph.
 - Never start a normal paragraph line with one of those keys followed by a colon (for example a line beginning
   "example: " inside the how section would start a new section). Never start a line with "# ".
 - `terms`: 6 to 10 lines, each `Term — definition` with a space, an em dash (—) and a space.
@@ -74,6 +74,15 @@ Rules:
 - `ref`: kinds are paper, book, blog, docs, course, video, spec. 4 to 8 sources. Keep every existing source that is
   correct. Give a URL only if you have verified it (fetched it, or it is a stable official address you are sure of);
   otherwise leave the URL empty (the app links to a search instead). Format with `|` separators.
+  An optional fifth field is a short note: why to read it and about how long it takes, for example
+  `ref: blog | Title | Org, 2024 | https://... | How Figma sharded Postgres with a rollback path · about 20 min`.
+- `case` (optional, since v11): real systems from the company's own write-up, one per line, 8 fields joined by ` | `:
+  `case: org | year | title | the problem | what they built | the result (a verified number) | the lesson | source URL`.
+  The app shows the problem first and hides the rest until the reader opens it, so the problem must stand alone.
+  Use only facts from the primary post; one to three cases per concept. Extra cases can live in an `@@+ id` block
+  in a file that sorts after the concept's deep read (for example `content/reads/long/z_cases_2026.txt`).
+- How the page teaches (v11): the first quiz question is shown before "How it works" as a guess-first question,
+  and the first two again after it as a quick check, so write quiz 1 and 2 about the core mechanism.
 
 ## Section targets (words)
 
