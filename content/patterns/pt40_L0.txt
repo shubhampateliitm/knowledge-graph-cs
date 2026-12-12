@@ -1,0 +1,418 @@
+@@ aerospike
+== Hybrid memory: RAM index, SSD data, one-hop read
+kind: sharding, tiered-storage
+when: You need key lookups with a strict p99 under a few milliseconds over billions of records, and keeping all data in RAM costs too much.
+how: The smart client hashes the set name and the key with RIPEMD-160 into a 20-byte digest. Twelve bits of the digest give a partition from 0 to 4,095. The client holds a partition map, so it sends the request straight to the master node. There is no router and no coordinator.
+On the node, a 64-byte index entry per record lives in RAM. It holds the exact device, block and offset of the record. The node walks a small red-black tree (a sprig) in RAM, then reads the record with one SSD read of about 100 µs. Writes go into an 8 MiB in-memory write block, which is written to the raw device in one sequential write. The old copy becomes dead space, and a background defragmenter cleans blocks that are less than 50% live.
+The cost is index memory: 64 bytes times records times copies. For 2 billion devices at replication factor 2 this is about 256 GB across the cluster, whatever the record size. Keep one record per device, not one per event.
+used: Real-time bidding profile stores in ad tech, where Aerospike started; fraud checks, payments and telecom lookups with the same latency need.
+avoid: When the data fits easily in RAM and you need rich structures (use Redis), or when you need range reads inside a partition (use Cassandra or ScyllaDB).
+flow:
+  Bidder [client: smart client] -> Aerospike node B [svc: master p1703] : get(device) | The client hashes the key, takes 12 bits as the partition, and calls the master from its partition map.
+  Aerospike node B -> Primary index [cache: 64 B per record] : find digest | The node walks one small red-black tree in RAM to find the device, block and offset.
+  Primary index -> Raw NVMe SSD [store: no file system] : one random read | One read of about 100 µs returns the whole record, so the cost does not grow with data size.
+  Bidder -> Aerospike node B : put(device) | An update creates a whole new copy of the record in a write block.
+  Aerospike node B ~> Raw NVMe SSD : 8 MiB sequential write | The full block is written in one pass; the old copy is cleaned later by defragmentation.
+ref: paper | Aerospike: Architecture of a Real-Time Operational DBMS | V. Srinivasan, B. Bulkowski et al., VLDB 2016 | https://vldb.org/pvldb/vol9/p1389-srinivasan.pdf
+ref: docs | Primary index | Aerospike | https://aerospike.com/docs/database/learn/architecture/data-storage/primary-index
+
+== Frequency cap in one record with server-side operations
+kind: optimistic-concurrency, batching
+when: Many ad servers update the same device's counters at once, and a read-modify-write from the client would lose updates.
+how: Keep everything one request needs in one record per device. Bins hold segment ids, a counter for each active campaign, and timestamps. The record has a TTL, so a cap such as "3 per day" expires on its own, with no delete job.
+The ad server does not read the record, change it and write it back. It sends one operate call that increments one bin and reads the result. The node runs it on the master under the record lock, so two servers never overwrite each other. A generation counter, which grows on every write, lets a client do a compare-and-set when it needs one.
+Each such write copies the whole record to a new write block, so a large record that changes often creates much write work. Keep the record small. A batch get reads many devices in one round trip when one page needs several keys.
+used: Frequency caps and session state in ad servers; the Aerospike read recommends one record per device or user with lists and maps in bins.
+avoid: When the limit must never be exceeded, such as a balance; use a strong-consistency namespace (Enterprise) or a reservation service.
+flow:
+  Ad server A [svc] -> Device record [store: caps and segments] : operate: incr cap, read | Server A increments the campaign counter and reads the new value in one call.
+  Ad server B [svc] -> Device record : operate: incr cap, read | Server B does the same at the same time; the node applies the two calls one after the other.
+  Device record -> Ad server A : cap = 2 | Server A sees 2, which is below the cap of 3, so it may show the ad.
+  Device record -> Ad server B : cap = 3 | Server B sees 3, which is the cap, so it stops showing this campaign.
+  * Device record: TTL 24 h | The record expires after the TTL, so the daily cap resets without a batch job.
+ref: docs | Capacity planning | Aerospike | https://aerospike.com/docs/database/manage/planning/capacity.md
+
+== Rack-aware replicas and cross-datacenter replication
+kind: leader-follower, multi-region
+when: Profiles must survive the loss of a node, a zone or a whole data center, and bidders in each region need local reads.
+how: With replication factor 2, each partition has a master and one replica on another node. With rack awareness on, the replica sits in another rack, which you map to a cloud availability zone. A write goes to the master, the master sends it to the replica, and by default the client gets its answer after the replica has it.
+Nodes send heartbeats. When a node dies, the others agree on new membership with a Paxos-based protocol. Replicas become masters, clients fetch the new partition map, and migration copies data in the background to restore the replica count. Migration uses network and disk, so p99 can rise for a while.
+For a second region, cross-datacenter replication (XDR, Enterprise Edition) ships changes to a remote cluster in the background. Each region serves its own reads. Practise the failure: kill a node at peak load and watch migration time.
+used: Ad-tech profile stores run in several regions near the bidders; XDR is the Enterprise feature for this.
+avoid: When one zone is enough for the risk and cost; or when the Community Edition must be used, because XDR is not in it.
+flow:
+  Smart client [client] -> Node A [svc: master rack 1] : write | The client sends the write to the master of the partition.
+  Node A -> Node B [svc: replica rack 2] : replicate | The master copies the write to the replica in another rack before it answers.
+  Node A ~> Remote cluster [db: region 2] : XDR async | Cross-datacenter replication sends the change to the other region in the background.
+  Node A -x> Node B : heartbeat lost | Node A stops answering heartbeats, and the other nodes suspect it is dead.
+  * Node B: new master | The remaining nodes agree on a new membership and Node B becomes master of the partition.
+  Smart client -> Node B : read from new map | The client gets the new partition map and continues; migration restores the second copy.
+ref: paper | Aerospike: Architecture of a Real-Time Operational DBMS | V. Srinivasan, B. Bulkowski et al., VLDB 2016 | https://vldb.org/pvldb/vol9/p1389-srinivasan.pdf
+ref: docs | Database release notes | Aerospike | https://aerospike.com/docs/database/release
+
+@@ maestro
+== Data-ready signals instead of clock schedules
+kind: event-driven, dag-execution
+when: Downstream pipelines belong to other teams, and they must start when upstream data really exists, not at a guessed hour.
+how: In Maestro, a signal is a small event, such as "table imps_raw has a new partition". A job that produces a table emits the signal when it finishes. A workflow can have a trigger on a signal, or a step that waits for one. Maestro has a signal service for this.
+When the signal arrives, the engine starts a new workflow instance. It then runs the steps as a DAG: a step starts when all steps it depends on are done. Steps do not run in the engine. A step runtime hands the work to Spark, Trino, a container or a notebook and watches it.
+The signal is the contract between teams. The reporting team never reads the producer's schedule. If the upstream job is late, only the downstream run is late, and nothing runs on missing data. The cost is that a lost signal means a missed run, so teams add a check or a time-based fallback.
+used: Netflix runs its data and ML pipelines on Maestro (open source since July 2024); Airflow has a similar idea in dataset-based scheduling.
+avoid: When the pipeline has one owner and a fixed daily time is enough; a plain schedule is simpler.
+flow:
+  Ingest workflow [svc] -> Signal service [svc: Maestro] : signal: imps_raw ready | The upstream job tells Maestro that the new partition of imps_raw exists.
+  Signal service -> Aggregate workflow [svc: waits on signal] : trigger | A workflow with a trigger on this signal gets a new instance.
+  Aggregate workflow -> Spark job [svc: step runtime] : run aggregate | The engine starts the step when its dependencies are done and hands the work to Spark.
+  Spark job -> imps_by_campaign [lake: Iceberg table] : write | The job writes the daily aggregate to an Iceberg table.
+  Aggregate workflow ~> Signal service : signal: aggregate ready | The workflow emits its own signal, which starts the dashboard workflow of another team.
+ref: blog | Maestro: Netflix's Workflow Orchestrator | Netflix Technology Blog, 2024 | https://netflixtechblog.com/maestro-netflixs-workflow-orchestrator-ee13a06f9c78
+ref: docs | Netflix/maestro repository and README | Netflix, 2024 | https://github.com/Netflix/maestro
+
+== Incremental processing with an Iceberg change table
+kind: open-table-format, etl-elt
+when: Late data forces a pipeline to re-read days of history each run, and the cost or run time is too high.
+how: An Iceberg table is a list of snapshots, and each snapshot points to data files. Netflix builds an extra Iceberg table that holds only references to the data files of the source table, plus the range of change for chosen fields. It does not copy data.
+A downstream workflow reads this change table and processes only the files that are new since its last run. Maestro has a trigger and a step type for this: the trigger starts the workflow when a new change range exists, and the step receives the range as a parameter.
+Take 2 billion new rows a day, and 3% of rows arriving up to 2 days late. Without this, the job reads 3 days, about 6 billion rows. With it, the job reads about 2.06 billion rows. If run time follows rows read, 90 minutes becomes about 31 minutes (illustrative). Backfills also become simple, because the change range names exactly what to recompute.
+used: Netflix described incremental processing on Maestro and Iceberg in a January 2024 post and at QCon San Francisco in November 2024.
+avoid: When tables are small, or when the logic needs the whole history each time; a full recompute is simpler.
+flow:
+  imps_raw [lake: Iceberg source] -> Change table [lake: file refs only] : new files since snapshot | The change table records which data files were added; it copies no data.
+  Change table -> Maestro trigger [svc] : new change range | A new range of change starts a new workflow instance.
+  Maestro trigger -> Aggregate step [svc: gets range] : run with range | The step receives the change range as a parameter.
+  Aggregate step -> imps_raw : read changed files | The Spark job reads only the new and late files, about 2.06 billion rows, not 6 billion.
+  Aggregate step -> imps_by_campaign [lake: Iceberg target] : merge results | The job merges the result into the aggregate table.
+ref: blog | Incremental Processing using Netflix Maestro and Apache Iceberg | Netflix Technology Blog, 2024 | https://netflixtechblog.com/incremental-processing-using-netflix-maestro-and-apache-iceberg-b8ba072ddeeb
+ref: docs | Apache Iceberg table spec | Apache Iceberg project | https://iceberg.apache.org/spec/
+
+== Throttled backfill with a run strategy
+kind: backfill-replay, load-leveling
+when: A bug fix or a new column means many past days must be recomputed, and the cluster must not be flooded.
+how: A backfill creates one new run for each past date, for example 60 days. Without a limit, 60 Spark jobs would start together and compete for the same cluster. Maestro lets you set a run strategy on the workflow. The strategy says how to handle many waiting instances: one after another, in parallel up to a limit, or only the latest.
+With a limit of 6, Maestro starts 6 runs. When one ends, the next starts, so 60 runs finish in about 10 waves and the cluster never has more than 6 aggregations at once. Each run is a new run of an existing instance, so history stays visible.
+Failures are handled by policy. A failed step retries, for example 2 more times with 5 minutes between tries. If it still fails, the owner is told and can restart from the failed step. Steps that passed do not run again.
+used: Netflix Maestro; Airflow has a similar backfill command with a limit on active runs.
+avoid: When the recompute is small enough to run in one job; or when dates depend on each other and must run in strict order (set the limit to 1).
+flow:
+  Engineer [user] -> Maestro API [svc] : backfill 60 days | The engineer asks for a rerun for 60 past dates after a bug fix.
+  Maestro API -> Run queue [queue: 60 instances] : enqueue | Maestro creates one run for each date and puts them in a queue.
+  Run queue -> Spark cluster [svc: max 6 at once] : start 6 runs | The run strategy lets only 6 instances run in parallel.
+  * Run queue: 54 waiting | As each run ends, the next one starts, so the load stays flat.
+  Spark cluster -x> Maestro API : step failed, OOM | One step runs out of memory, and the retry policy tries again.
+  Engineer -> Maestro API : raise memory, restart step | The owner changes a parameter and restarts from the failed step only.
+ref: blog | Orchestrating Data/ML Workflows at Scale With Netflix Maestro | Netflix Technology Blog, 2024 | https://netflixtechblog.com/orchestrating-data-ml-workflows-at-scale-with-netflix-maestro-aaa2b41b800c
+ref: docs | Netflix/maestro repository and README | Netflix, 2024 | https://github.com/Netflix/maestro
+
+@@ cellarch
+== Cell router with a key-to-cell table
+kind: deployment-stamp, sharding
+when: One outage in a shared service would hurt all customers, and you can afford to run several full copies of the service.
+how: Choose a partition key that is in almost every request, such as merchant id or account id. Run N cells. Each cell has its own compute, queues, caches and database. Each key belongs to exactly one cell.
+A thin cell router reads the key from the request, finds the cell in a mapping table and forwards the request. For 1,000,000 merchants the table has 1,000,000 rows of about 16 bytes, so it is about 16 MB. Each router instance keeps it in memory and refreshes it every few seconds. The router is the one shared part, so it must have no business logic and its own strict change control.
+Size each cell from load tests. If a cell runs well up to 2,000 requests per second and you plan 70% fill, 12,000 requests per second needs at least 9 cells. A team may run 12 for spare room. One failed cell then hurts about 8% of merchants, not 100%. Cells must not call each other, or a failure crosses the border.
+used: AWS describes the pattern in its Well-Architected paper (2023); American Express described payment-network cells in a 2026 post.
+avoid: When the system is small or an outage is cheap; use a shared service with good canary releases instead.
+flow:
+  Merchant app [client] -> Cell router [svc: thin and shared] : POST /pay merchant 481 | The request carries the partition key, merchant 481.
+  Cell router -> Mapping table [store: 16 MB in RAM] : key -> cell 7 | The router looks up the owner cell in a small table it keeps in memory.
+  Cell router -> Cell 7 [svc: full copy] : forward | The router forwards the request. Cell 7 serves it without calling any other cell.
+  Cell router -x> Cell 3 [svc: full copy] : cell down | Cell 3 fails, and only about 8% of merchants are affected.
+  Control plane [svc: separate] ~> Mapping table : move merchant | A separate control plane creates cells and updates the table; it is not on the request path.
+ref: docs | Reducing the Scope of Impact with Cell-Based Architecture | AWS Well-Architected, 2023 | https://docs.aws.amazon.com/wellarchitected/latest/reducing-scope-of-impact-with-cell-based-architecture/reducing-scope-of-impact-with-cell-based-architecture.html
+ref: docs | Cell routing (router design) | AWS Well-Architected, 2023 | https://docs.aws.amazon.com/wellarchitected/latest/reducing-scope-of-impact-with-cell-based-architecture/cell-routing.html
+
+== Cell-by-cell deploy waves
+kind: blue-green, deployment-stamp
+when: You release often, and a bad build must reach only a small share of customers before you can stop it.
+how: A cell is a real boundary, so it works as a canary with its own data, queues and caches. A corrupt write or a full queue in one cell cannot move to another.
+Plan the waves. Wave 1 is one cell with low-risk customers, about 83,000 of 1,000,000 merchants in a 12-cell fleet. The pipeline waits, for example 30 minutes, and checks error rate and latency against the old cells. Wave 2 is 2 cells. Wave 3 is the other 9 cells in groups of 3.
+If a check fails, the pipeline stops and rolls back that one cell. At most 8.3% of merchants saw the bad build. Set the check as an automatic gate, not a manual step. The router and the control plane are shared, so they need their own, even slower, release path.
+used: AWS service teams deploy cell by cell, as the Well-Architected cell deployment guidance describes; the same method suits payment and trading systems.
+avoid: When there are only one or two cells; a normal canary on a percentage of traffic is then enough.
+flow:
+  CI pipeline [svc] -> Cell 1 [svc: wave 1, v2] : deploy v2 | Wave 1 deploys the new build to one cell only.
+  Cell 1 -> Health gate [svc: errors and p99] : metrics for 30 min | The gate compares the new cell with the old cells.
+  Health gate -> CI pipeline : pass | The check passes, so the pipeline continues.
+  CI pipeline -> Cells 2-3 [svc: wave 2] : deploy v2 | Wave 2 covers 2 cells.
+  Cells 2-3 -x> Health gate : errors rise | Errors rise in wave 2, and the gate fails.
+  Health gate -> CI pipeline : stop and roll back | The pipeline stops and rolls back the 3 cells; the other 9 never saw v2.
+ref: docs | Cell deployment | AWS Well-Architected, 2023 | https://docs.aws.amazon.com/wellarchitected/latest/reducing-scope-of-impact-with-cell-based-architecture/cell-deployment.html
+
+== Shuffle sharding inside a shared fleet
+kind: bulkhead, sharding
+when: Many customers share one worker fleet, and one bad customer must not take down the others.
+how: Give each customer a small random subset of workers, not the whole fleet and not one fixed group. Requests from a customer go only to their subset. Two customers rarely share the same subset.
+Amazon Route 53 has 2,048 virtual name servers and gives each domain a shard of 4. That makes about 730 billion different shards. If one customer is attacked and its 4 servers fail, another customer shares all 4 only with tiny probability. A client can retry on its other servers.
+This is cell thinking at a smaller scale. Plain cells give isolation by fixed groups: a bad customer takes down its own cell, and all customers of that cell suffer. Shuffle sharding reduces the shared fate inside one cell or fleet. It needs clients that retry on another worker, and a stable mapping from customer to subset.
+used: Amazon Route 53 (described by Colm MacCarthaigh in the Amazon Builders' Library).
+avoid: When the fleet is small, because few distinct subsets exist; or when workers hold state that cannot move.
+flow:
+  Customer A [client] -> Router [svc: hash to subset] : request | The router hashes the customer id to pick the customer's subset of 4 workers.
+  Router -> Subset A [svc: workers 17 301 902 1544] : send | Customer A's requests go only to these 4 of 2,048 workers.
+  Customer B [client] -> Router : request | Customer B has a different random subset of 4.
+  Router -> Subset B [svc: workers 17 55 1203 1999] : send | B shares only worker 17 with A, so most of its capacity is not affected.
+  Customer A -> Router : poison request | A sends a request that crashes a worker, and its retries try the other workers in its subset.
+  Router -x> Subset A : all 4 crash | All of A's workers fail. B still has 3 healthy workers.
+ref: blog | Workload isolation using shuffle sharding | Colm MacCarthaigh, Amazon Builders' Library | https://builder.aws.com/content/3F06NpJ8YeoIGP8VHTw4n81pFn8/workload-isolation-using-shuffle-sharding
+
+@@ dataabstraction
+== Namespace-driven key-value facade with a cache tier
+kind: api-gateway, cache-aside
+when: Many teams use databases with different drivers, retries and cache keys, and the platform team wants one safe API.
+how: The platform exposes one small data model. In Netflix's Key-Value layer it is a two-level map: an id string, hashed to choose a partition, maps to a sorted map of byte keys to byte values. The API has PutItems, GetItems and DeleteItems. The client does not name a database. It names a namespace.
+A namespace is configuration: which stores, which regions, which consistency target and which limits. Netflix's example uses Cassandra as primary storage, a "read your writes" target, and an EVCache layer in front with a default TTL of 180 seconds. A read tries the cache first and falls back to Cassandra, then fills the cache.
+Because the abstraction is the only writer, it can keep the cache correct. It also owns the shard key, so no app can choose a bad one. Large values are cut into chunks stored apart from the metadata, and pages are limited by bytes, not by item count. The price is one more network hop and a smaller feature set than the raw database.
+used: Netflix Data Gateway and its Key-Value layer (2024); the same idea as Facebook's TAO for its graph.
+avoid: When one team owns one database and has no sharing or migration needs; the extra hop and service are not worth it.
+flow:
+  App [client] -> KV abstraction [svc: namespace profiles] : GetItems(u42) | The app calls the namespace with an id; it knows nothing about Cassandra.
+  KV abstraction -> EVCache [cache: TTL 180 s] : lookup u42 | The service tries the cache first.
+  EVCache -x> KV abstraction : miss | The key is not in the cache.
+  KV abstraction -> Cassandra [db: primary store] : read partition u42 | The service reads the partition of the hashed id. All items of the id sit together, sorted.
+  KV abstraction ~> EVCache : fill | The service fills the cache so the next read is fast.
+  KV abstraction -> App : items + next page token | The page is limited by bytes; the app asks for the next page with the token.
+ref: blog | Introducing Netflix's Key-Value Data Abstraction Layer | Netflix Technology Blog, 2024 | https://netflixtechblog.com/introducing-netflixs-key-value-data-abstraction-layer-1ea8a0a11b30
+
+== Store migration behind a namespace
+kind: strangler-fig, control-data-plane
+when: You must move data to a new database, and you cannot ask dozens of teams to change their code.
+how: Apps refer only to the namespace, so the platform team can change the backend. The control plane holds the namespace configuration, and the data plane serves requests.
+First, add the new backend to the namespace and turn on dual writes: every write goes to the old and the new store. Second, copy the existing ids in the background. Third, compare samples of reads from both stores and look at the differences. Fourth, switch the primary reads to the new store. Last, stop writing to the old store.
+Each step can be reversed by a configuration change. Without the layer, each service that talks to the old store needs its own project, and its own risk. The cost is that the platform team must build and test the copy and compare tools. They must also keep both stores correct while dual writes run, so writes need an idempotency token.
+used: Netflix describes a namespace that may span several backends (Cassandra, EVCache, DynamoDB, RocksDB); Vitess does a similar job for MySQL sharding.
+avoid: When the data is small enough to move in one maintenance window.
+flow:
+  Platform team [user] -> Control plane [svc: namespace config] : add backend DynamoDB | The team adds a second backend to the namespace; no app changes.
+  Control plane -> KV abstraction [svc: data plane] : new config | The data plane reads the new config.
+  App [client] -> KV abstraction : PutItems | The app writes as before.
+  KV abstraction -> Cassandra [db: old store], DynamoDB [db: new store] : dual write | Every write goes to both stores.
+  KV abstraction ~> DynamoDB : background copy | Old ids are copied in the background, and sample reads are compared.
+  Platform team -> Control plane : switch primary reads | After the compare is clean, reads move to the new store with one config change.
+ref: blog | Introducing Netflix's Key-Value Data Abstraction Layer | Netflix Technology Blog, 2024 | https://netflixtechblog.com/introducing-netflixs-key-value-data-abstraction-layer-1ea8a0a11b30
+
+== Idempotency token with hedged and retried writes
+kind: idempotent-consumer, hedged-requests
+when: Writes must be safe to retry and to hedge, so that one slow replica or lost reply does not hurt the tail latency or the data.
+how: Each PutItems call carries an idempotency token: a generation time plus a random nonce. Netflix prefers tokens made on the client. It notes that clock drift on its EC2 Nitro instances is under 1 ms, and the server rejects tokens with a large drift.
+If the reply is lost, the client retries with the same token. The store sees the same token for the same write and applies it once. This also makes hedging safe: after a latency target is missed, the client sends a second copy to another server. The first answer is used, and the second copy does not write twice.
+The service tells the client its latency target, timeouts and hedging settings in a handshake, so these are set by the platform. The Distributed Counter layer reuses the same token to count an event only once. For strict ordering, the post mentions other options such as ZooKeeper or transaction ids.
+used: Netflix Key-Value and Counter layers; the pattern is common in payment and ordering APIs.
+avoid: When the operation is already naturally idempotent, such as setting a value by key with a version; then a version check is simpler.
+flow:
+  Client [client] -> KV server 1 [svc] : PutItems token T1 | The client sends a write with token T1.
+  KV server 1 -> Store [db: Cassandra] : write once | The server writes the row and records T1.
+  KV server 1 -x> Client : reply lost | The reply is lost on the network.
+  Client -> KV server 2 [svc] : retry, same token T1 | After the latency target, the client hedges to another server with the same token.
+  KV server 2 -> Store : token T1 seen | The store sees T1, so it does not write the row again.
+  KV server 2 -> Client : ok | The client gets an answer. The data has changed once.
+ref: blog | Introducing Netflix's Key-Value Data Abstraction Layer | Netflix Technology Blog, 2024 | https://netflixtechblog.com/introducing-netflixs-key-value-data-abstraction-layer-1ea8a0a11b30
+ref: paper | The Tail at Scale | Dean & Barroso, CACM 2013 |
+
+@@ profilestore
+== Batch and stream writers with one owner per field
+kind: lambda-arch, idempotent-consumer
+when: A profile needs slow, rich fields from the lakehouse and fast fields from live events, in one record that is read on every request.
+how: A Spark or Databricks job computes full profiles or changed fields every few hours and writes them in bulk. A Kafka consumer or Flink job updates fast fields, such as the last episode watched or an impression counter, within seconds. Both write to the same record in the profile store.
+Give each field one owner pipeline when you can. This removes most conflicts. Where two writers meet, use a rule: last write wins by field timestamp for traits, add for counters, union for segment sets. Make every write idempotent with an event id or a version, because Kafka delivers at least once and Spark tasks retry.
+Windowed values use day buckets: a rolling 7-day count is 7 or 8 daily buckets that the reader sums. Treat the stored profile as a cache. The truth is the event log in the lakehouse, so a bad batch can be rebuilt.
+used: Ad-tech and CTV profile stores built on Aerospike, Cassandra or DynamoDB; the same split appears in feature stores such as Feast.
+avoid: When a nightly batch is fresh enough; then skip the stream path and its extra rules.
+flow:
+  Lakehouse job [svc: Spark every 4 h] -> Profile store [db: key household] : bulk write fields | The batch job writes rich fields for millions of profiles. It owns these fields.
+  Kafka events [topic: raw events] -> Stream job [svc: Flink] : events | The stream job reads fresh events.
+  Stream job -> Profile store : incr counter, last_seen | The stream job updates only its own fields, and each write has an event id.
+  Kafka events -x> Stream job : redelivered event | Kafka sends an event again after a restart.
+  * Stream job: dedup by event id | The duplicate is dropped, so the counter is not added twice.
+  Bidder [client] -> Profile store : get(household) | The bidder reads one record that holds both batch and stream fields.
+ref: paper | Dynamo: Amazon's Highly Available Key-value Store | DeCandia et al., SOSP 2007 |
+ref: docs | Feast documentation: online store | Feast project |
+
+== Household key with an alias table and rebuild-on-merge
+kind: identity-graph, precompute
+when: Decisions are made per household or person, but requests arrive with many different ids (device, hashed email, cookie).
+how: The profile key is the canonical id, such as household_id from the identity graph. An alias table maps every device id, hashed email or cookie to that household. A request with a device id reads the alias first, then the profile.
+When the graph links two clusters, the profiles must merge. Adding the counters would be wrong, because events can be counted twice, and a later split cannot be undone. So treat the graph assignment and the event log as the truth. A merge is then a graph update plus a rebuild of the household profile from events. An un-merge is a rebuild for the two new clusters.
+Merge waves can rewrite tens of millions of records and double the write rate for hours. Throttle them and write high-priority profiles first. A cheaper option is to keep small per-device sub-records inside the household record and sum them at read time.
+used: CTV and ad-tech systems keyed by household; the Aerospike read gives this as its example of one record per entity.
+avoid: When decisions are per device only, such as a phone app; use device-keyed profiles and skip the alias read.
+flow:
+  Identity graph job [svc: daily] -> Alias table [db: device to household] : update links | The graph job writes the new device-to-household links.
+  Identity graph job -> Merge queue [queue: to rebuild] : household 77, 91 merged | Changed clusters are queued for a rebuild.
+  Merge queue -> Rebuild job [svc: from event log] : throttled batches | The job rebuilds profiles from events, at a limited write rate.
+  Rebuild job -> Profile store [db: key household] : write household 77 | The rebuilt profile replaces the old ones.
+  Bidder [client] -> Alias table : device d9 | A request arrives with only a device id.
+  Alias table -> Profile store : household 77 | The alias gives household 77, and the bidder reads that profile.
+ref: paper | Aerospike: Architecture of a Real-Time Operational DBMS | V. Srinivasan, B. Bulkowski et al., VLDB 2016 | https://vldb.org/pvldb/vol9/p1389-srinivasan.pdf
+
+== Read with a hard timeout and a default profile
+kind: rtb, timeout-deadline
+when: The profile read sits inside an auction with a budget of about 100 ms, and a slow read must not lose the bid.
+how: A bidder has about 100 ms in total. Give the profile read a budget of about 5 to 10 ms at p99, and about 1 ms at p50. The path has one network hop, one lookup and decoding.
+To protect the tail: keep records under a few KB, use connection pools, put the store in the same zone as the bidders, read only the bins you need, and keep a small client-side cache for very hot keys. Set a hard client timeout, for example 8 ms.
+On timeout, do not wait. Bid with a default profile or with request data only. A weaker bid is better than a lost auction. Count the timeouts: a rising timeout rate is an early warning of an overloaded node or a hot key. A hot key always lands on one master, so cache it in the bidder.
+used: Real-time bidding systems in ad tech, which were the reason for Aerospike; CTV ad decisioning has the same limit.
+avoid: When the request has no hard deadline, such as an offline report; then a normal retry is fine.
+flow:
+  Bid request [client: SSP] -> Bidder [svc: 100 ms budget] : device d9 | The exchange sends a request. The bidder has about 100 ms.
+  Bidder -> Local cache [cache: hot keys] : get household | The bidder checks its small cache first.
+  Bidder -> Profile store [db: p99 5 to 10 ms] : get, timeout 8 ms | On a miss it reads the store with a hard timeout.
+  Profile store -x> Bidder : slow, timeout | One node is slow, and the 8 ms timeout fires.
+  * Bidder: default profile | The bidder continues with a default profile and counts the timeout.
+  Bidder -> Bid request : bid at 41 ms | The bid is returned in time.
+ref: paper | Aerospike: Architecture of a Real-Time Operational DBMS | V. Srinivasan, B. Bulkowski et al., VLDB 2016 | https://vldb.org/pvldb/vol9/p1389-srinivasan.pdf
+
+@@ workloadattest
+== Node and workload attestation, then a short-lived SVID
+kind: chain-of-trust, zero-trust
+when: Many services need an identity without a stored password, and the identity must come from facts about where and what the program runs.
+how: SPIRE has a server, an agent on each node, and a Workload API on a local socket. First the agent attests the node to the server. A node attestor plugin gives the evidence: an AWS instance identity document, a Google Compute Engine token, a Kubernetes service account token, or a one-time join token. The server checks it with the platform.
+Then a process connects to the agent's socket. The agent asks the kernel who the caller is and collects selectors, such as Kubernetes namespace and service account. The caller sends no secret. The agent matches the selectors to a registration entry, for example "k8s:ns:shop and k8s:sa:ledger get spiffe://acme.com/shop/ledger".
+If an entry matches, the server signs an SVID. By default an X.509 SVID lives 1 hour and a JWT SVID lives 5 minutes. If nothing matches, the caller gets nothing. The chain is only as strong as its evidence: a weak join token or loose pod rules make a weak identity.
+used: SPIFFE and SPIRE, CNCF graduated projects; Istio and other meshes give each workload a SPIFFE ID.
+avoid: When all callers and targets are in one cloud; the native workload identity (IAM roles, managed identities) costs nothing to run.
+flow:
+  SPIRE agent [svc: on node n7] -> SPIRE server [svc: signing authority] : node attestation | The agent proves which node it is, using the platform's evidence.
+  Ledger pod [client: no secret] -> SPIRE agent : connect to socket | The pod calls the Workload API and sends no password.
+  SPIRE agent -> Ledger pod : who are you? (kernel) | The agent reads the caller's process, and finds namespace shop and service account ledger.
+  SPIRE agent -> SPIRE server : match entry, request SVID | The selectors match an entry, so the agent asks the server to sign.
+  SPIRE server -> SPIRE agent : X.509 SVID, 1 hour | The server signs a certificate whose URI name is the SPIFFE ID.
+  SPIRE agent -> Ledger pod : SVID + key + trust bundle | The pod receives its identity. A debug pod with no entry would get nothing.
+ref: docs | SPIRE concepts | SPIFFE project (CNCF) | https://spiffe.io/docs/latest/spire-about/spire-concepts/
+ref: docs | SPIFFE concepts | SPIFFE project (CNCF) | https://spiffe.io/docs/latest/spiffe-about/spiffe-concepts/
+
+== Mutual TLS with auto-rotated SVIDs
+kind: zero-trust, sidecar
+when: Services must authenticate each other on every call, and a stolen key must stop working soon.
+how: Each side holds an X.509 SVID from the Workload API. A library or a proxy such as Envoy uses it as the TLS certificate. Both sides present certificates, check that the peer's chain leads to a root in the trust bundle, and read the SPIFFE ID from the certificate.
+The server then makes an authorization decision from the name: "web may call ledger". The report service is on the same node and network, but it is refused because its name is not on the list.
+The agent renews the SVID before it expires, for example about half way through a 1 hour life, and streams the new one over the Workload API. The proxy swaps the certificate without a restart. For 2,000 workloads this is about one signing per second in the whole cluster, which is small work. A stolen key is useless after at most one hour.
+used: Service meshes such as Istio, and Envoy with SPIRE, give each workload a SPIFFE ID for mutual TLS.
+avoid: When a load balancer ends the TLS connection between the two services; use a JWT SVID with an audience, and accept replay risk.
+flow:
+  SPIRE agent [svc] ~> Web proxy [svc: sidecar SVID web] : new SVID at 30 min | The agent pushes a fresh certificate before the old one ends.
+  Web proxy -> Ledger proxy [svc: sidecar SVID ledger] : mTLS handshake | Both sides send certificates and check them against the trust bundle.
+  Ledger proxy -> Ledger app [svc: policy] : caller is shop/web | The proxy passes the verified caller name to the policy.
+  Ledger app -> Web proxy : allowed, response | Policy says web may call ledger.
+  Report proxy [svc: SVID report] -x> Ledger proxy : not allowed | Report has a valid certificate, but its name is not on the list, so the call is refused.
+ref: docs | SPIFFE overview | SPIFFE project (CNCF) | https://spiffe.io/docs/latest/spiffe-about/overview/
+
+== Trading a cloud identity for your own on managed compute
+kind: signed-request, federated-identity
+when: Jobs run on managed compute where you cannot run an agent next to the job, and the job has only a cloud role.
+how: Netflix described this method in a 2026 post for Spark jobs. The control plane signs a claim: which Data Project, which IAM role and which environment the job belongs to. The job's driver then signs an AWS STS GetCallerIdentity request but does not send it. This pre-signed request proves that its signer holds the role's credentials.
+The driver sends the signed request and the signed claim to the identity service. The service calls STS, reads the role, checks the signature of the claim, and checks that the role from AWS equals the role in the claim. Only then does it issue a Netflix X.509 certificate for the Data Project.
+Two independent facts must agree, so a job cannot claim a project it does not own. The result is an identity of your own, not a cloud role, so it works for services outside that cloud.
+used: Netflix for Spark jobs on managed compute (post by Dhruv Pratap, 2026); the idea matches SPIFFE federation of trust.
+avoid: When you can run a node agent beside the workload; direct attestation is simpler.
+flow:
+  Control plane [svc] -> Spark driver [svc: job] : signed claim | The control plane signs which project and role the job may use.
+  Spark driver -> AWS STS [svc: cloud] : pre-signed STS call | The driver prepares the call but sends it to the identity service, not to AWS.
+  Spark driver -> Identity service [svc: issuer] : signed request + claim | The driver sends both proofs.
+  Identity service -> AWS STS : execute the call | The service runs the signed call and reads the real role.
+  Identity service -> Spark driver : X.509 cert for the project | If the role matches the claim, the service issues the certificate.
+ref: blog | Trading a Cloud Identity for Your Own: Workload Attestation on Managed Compute | Dhruv Pratap, Netflix Technology Blog, 2026 | https://netflixtechblog.com/trading-a-cloud-identity-for-your-own-workload-attestation-on-managed-compute-516d5a29b252
+
+@@ distcounter
+== Event log with idempotent writes and checkpointed rollup
+kind: event-sourcing, materialized-view, idempotent-consumer
+when: Counts must survive retries and crashes, and a total that is a few seconds old is acceptable.
+how: Do not update one number. Each write is an immutable event: counter name, delta, timestamp and an idempotency token. Netflix stores these events in its TimeSeries abstraction, in time buckets. A write is acknowledged when the event is durable. A retry with the same token leaves one record.
+A background rollup sums the events and stores the total with a checkpoint (lastRollupTs): everything before this time is already counted. The next rollup reads only newer events. It ignores the last few seconds, for example 5, so late writes in the window are not missed.
+A read returns the stored total, and also sends a small trigger for the counter to a rollup queue. Counters that are read stay fresh, and idle counters cost little. An "accurate" read adds the events after the checkpoint to the stored total. Netflix's post says its service handled about 75,000 count requests per second.
+used: Netflix Distributed Counter Abstraction (2024); ad systems that count impressions per user and campaign.
+avoid: When one fast increment is enough and loss of a few counts is fine; use Redis INCR.
+flow:
+  Ad server [svc] -> Event store [log: time buckets] : +1 u77:C token t-9f31 | The server writes one event with an id.
+  Event store -x> Ad server : ack lost | The acknowledgement is lost.
+  Ad server -> Event store : retry, same token | The store sees the same token and keeps one record.
+  Event store -> Rollup queue [queue: by counter hash] : trigger u77:C | A small trigger with only the counter name is queued.
+  Rollup queue -> Rollup worker [svc: lag 5 s] : batch of counters | The worker reads events after lastRollupTs and sums them.
+  Rollup worker -> Count store [db: total and checkpoint] : count 2, ts 10:00:00 | It saves the new total and the new checkpoint.
+ref: blog | Netflix's Distributed Counter Abstraction | Netflix Technology Blog, 2024 | https://netflixtechblog.com/netflixs-distributed-counter-abstraction-8d0c45eb66b2
+
+== Sharded counter for one hot key
+kind: sharding, scatter-gather
+when: One very popular counter gets more writes than one server can take, such as views of a live event.
+how: Split the counter views:42 into N sub-counters, views:42:0 to views:42:15. A write picks one of the 16 at random and does an atomic increment. A read adds all 16. The writes now spread over 16 servers. One Redis server can do about 100,000 increments per second, so 16 give about 1.6 million.
+The read now needs 16 lookups. The reader sends them in parallel and sums the results. Many teams cache the sum for a second or two, which is fine when the total can be a little old.
+Sharding only raises write throughput. It does not fix lost writes or double counts after a retry. For that you need an idempotency token or an event log. A sharded counter also cannot enforce a hard limit, because no single place knows the total at one moment.
+used: Sharded counters in Google App Engine Datastore and Firestore guides; Redis-based counters in many ad and video systems.
+avoid: When the key is not hot; one counter is simpler. Or when the read rate is very high and reads must be exact.
+flow:
+  Writer 1 [client] -> Counter shard 3 [cache: views:42:3] : INCR | A write picks a random shard out of 16.
+  Writer 2 [client] -> Counter shard 11 [cache: views:42:11] : INCR | Another writer picks another shard, so the two writes do not compete.
+  Reader [client] -> Sum service [svc: caches 2 s] : views:42? | The reader asks for the total.
+  Sum service -> Counter shard 3, Counter shard 11 : read all 16 shards | The service reads every shard in parallel.
+  Sum service -> Reader : total 1,284,303 | It adds the shards and returns the sum, which may be a little old.
+ref: blog | Netflix's Distributed Counter Abstraction | Netflix Technology Blog, 2024 | https://netflixtechblog.com/netflixs-distributed-counter-abstraction-8d0c45eb66b2
+
+== Per-region CRDT counters and sketches
+kind: crdt, multi-region
+when: Regions must accept counts on their own, and the global total only needs to agree later.
+how: A G-counter keeps one slot for each region. A region adds only to its own slot. The global total is the sum of all slots. To merge two copies, take the maximum of each slot. This is safe to repeat and safe in any order. A PN-counter uses two G-counters, one for adds and one for subtracts.
+Regions send their copies to each other in the background. If a message is late or repeated, the merge still gives the right result. A cap such as "at most 3 impressions" cannot be enforced this way, because the check needs agreement. Treat such caps as soft limits.
+For distinct counts, use HyperLogLog: about 12 KB gives a count with an error near 1%, and two sketches merge by taking the maximum of each register. For the top ads out of millions, use a count-min sketch. It never undercounts. Use sketches for decisions and reports, not for billing.
+used: CRDT counters in Riak and Redis Enterprise active-active; HyperLogLog in Redis and many analytics engines.
+avoid: When money is counted; use an event log with ids and sum it in a batch job.
+flow:
+  US region [svc: slot US = 120] -> Counter copy US [db: US 120 EU 80] : +5 local | The US region adds only to its own slot.
+  EU region [svc: slot EU = 80] -> Counter copy EU [db: US 100 EU 85] : +5 local | The EU region adds only to its own slot.
+  Counter copy US ~> Counter copy EU : replicate slots | Each region sends its slots to the other in the background.
+  * Counter copy EU: US 125, EU 85 | The merge takes the maximum of each slot, so the order of messages does not matter.
+  Counter copy EU ~> Counter copy US : replicate slots | The EU copy sends its slot back.
+  * Counter copy US: US 125, EU 85 | Both copies now show the total of 210.
+ref: paper | Conflict-free Replicated Data Types | Shapiro et al., SSS 2011 |
+
+@@ userembed
+== Two-tower training and ANN retrieval
+kind: two-tower-retrieval, online-offline
+when: You must pick the best 1,000 items out of millions for one user in a few milliseconds, such as shows for a household or ads for a viewer.
+how: Train two encoders. The user encoder and the item encoder each output a vector of the same length, usually normalized, so a dot product is cosine similarity. The training signal is "user u engaged with item i". With a contrastive loss, the other items in the batch are negatives.
+Offline, a job encodes all items and loads the vectors into an approximate nearest-neighbour index (HNSW or a quantized index). Online, the service gets the user vector, queries the index and receives the top 1,000 items in a few milliseconds. The final score must be a dot product, because only a dot product can be searched in an index. A heavier ranking model then orders the 1,000.
+The item side never depends on the user, so the index can be built before traffic. The user encoder can be a pooled average of recent items, or a sequence model with attention.
+used: YouTube's candidate-generation network (Covington et al., 2016); Pinterest's PinnerFormer; LinkedIn feed retrieval.
+avoid: When there are few items; score them all with the ranking model.
+flow:
+  Training job [svc: contrastive loss] -> Item index [store: ANN, HNSW] : item vectors | Offline, all item vectors are written to an ANN index.
+  Training job -> User encoder [model: user tower] : weights | The trained user tower is deployed to the serving system.
+  Viewer [user] -> Retrieval service [svc] : request | A request arrives for one household.
+  Retrieval service -> User encoder : recent events | The encoder turns recent history into one vector.
+  Retrieval service -> Item index : query vector | The service asks for the nearest 1,000 items.
+  Retrieval service -> Ranker [model: heavy model] : 1,000 candidates | The ranker scores the candidates and returns the top few.
+ref: paper | Deep Neural Networks for YouTube Recommendations | Covington, Adams & Sargin, RecSys 2016 |
+ref: paper | PinnerFormer: Sequence Modeling for User Representation at Pinterest | Pancha et al., KDD 2022 | https://arxiv.org/abs/2205.04507
+
+== Batch user vectors in a versioned store
+kind: feature-store, precompute
+when: User vectors are needed by many models and by the profile store, and fresh-to-the-minute vectors are not needed.
+how: A daily Spark or GPU job encodes all users from their history and writes vectors to a feature store or profile store. A bidder or ranker reads the vector by key at request time, as one more field of the profile. This is the cheapest mode. Faster modes are a streaming update after each session, or computing the vector inside the request. Many systems keep a batch vector for long-term taste and add a few live features for the last minutes.
+Every training run makes a new embedding space. Axis 5 of version 1 may mean nothing in version 2. So store a model id with every vector. Keep old and new vectors side by side during a rollout. Rebuild the ANN index for each version. Train downstream models on a fixed version, or learn a map between versions.
+A vector made from behavior is personal data in practice, because simple models can predict age or gender from it. Give it the same consent, retention and deletion rules as the raw events.
+used: Pinterest PinnerFormer was built for daily batch vectors; feature stores such as Feast hold embeddings for online serving.
+avoid: When the user's interest changes inside one session and freshness matters most; add a streaming or request-time part.
+flow:
+  Event lake [lake: 4 weeks of views] -> Encoder job [svc: Spark GPU daily] : user histories | The daily job reads the history of every household.
+  Encoder job -> Vector store [db: household and model v7] : vector + model id | Each vector is stored with the id of the model that made it.
+  Ranker [svc: trained on v7] -> Vector store : get vector | The ranker reads the vector with the profile.
+  Encoder job ~> Vector store : write v8 beside v7 | After a retrain, new vectors are written beside the old ones.
+  Ranker -x> Vector store : v8 not allowed | A model trained on v7 refuses v8 vectors, because the space is different.
+  * Vector store: v7 and v8 | The team retrains downstream models on v8, then removes v7.
+ref: paper | PinnerFormer: Sequence Modeling for User Representation at Pinterest | Pancha et al., KDD 2022 | https://arxiv.org/abs/2205.04507
+ref: paper | Information Leakage in Embedding Models | Song & Raghunathan, CCS 2020 |
+
+== Several interest vectors per shared household
+kind: scatter-gather, two-tower-retrieval
+when: One account is used by many people, such as a family TV, and one average vector would match no real interest.
+how: A household watches news and children's cartoons. The average of the two points between them and is near neither. Retrieval for that vector returns items that match no one.
+PinnerSage fixes this. It groups the user's engaged items into clusters. Each cluster gets one vector, and a medoid item names it. At serving time the system picks a few clusters, often weighted by recency and importance. It sends one ANN query for each cluster, in parallel, and merges the result lists. A ranking step then orders the merged list. Another way is to train the encoder to produce K vectors, each from its own attention head.
+The cost is more storage and more queries for each request, plus a merge step. The gain is coverage of minor interests, such as the one football match in four weeks.
+used: Pinterest PinnerSage (KDD 2020); the idea fits CTV households with several viewers.
+avoid: When interests are narrow, or when the extra queries break the latency budget; keep one vector.
+flow:
+  Viewer history [lake: 20 programs] -> Clustering job [svc: PinnerSage style] : engaged items | A job groups the items into clusters: news, cartoons, football.
+  Clustering job -> Household vectors [db: 3 vectors] : 3 cluster vectors | One vector per cluster is stored with a weight.
+  Retrieval service [svc] -> Household vectors : get vectors | At request time the service reads the 3 vectors.
+  Retrieval service -> ANN index [store: item vectors] : 3 parallel queries | One query for each chosen cluster runs in parallel.
+  ANN index -> Retrieval service : 3 candidate lists | Each list matches one real interest.
+  Retrieval service -> Ranker [model] : merged list | The merged list goes to the ranking model.
+ref: paper | PinnerSage: Multi-Modal User Embedding Framework for Recommendations at Pinterest | Pal et al., KDD 2020 | https://arxiv.org/abs/2007.03634

@@ -1,0 +1,434 @@
+@@ agentskills
+== Progressive disclosure with a bundled script
+kind: plugin-arch, agent-loop
+when: An agent must know many task procedures, but each task needs only one of them, and some steps must be exact.
+how: At start the agent scans its skill folders and reads only the frontmatter (name and description) of each SKILL.md. The standard says this costs about 100 tokens per skill, so 120 skills cost about 12,000 tokens in the system prompt. This is level one.
+When a user request matches a description, the agent reads the full SKILL.md body into context. This is level two. The standard suggests a body under 5,000 tokens and 500 lines. The body may say "read references/errors.md" or "run scripts/fetch_run.py". These are level three, and they load only when needed.
+A script is different from a reference. The agent runs it through its shell tool and sees only the output. The script's source code never enters the context, and it gives the same result every time. There is no router service: the model itself chooses a skill by reading the descriptions. So the description wording decides if the skill triggers.
+used: Claude Code, Claude apps and other agents that read SKILL.md folders; Anthropic reports more than 70 agent platforms that support the format.
+avoid: When guidance applies to almost every call; put it in always-loaded AGENTS.md or CLAUDE.md. Also avoid it for steps that must always run; use a hook or a script gate, because a skill is only advice.
+flow:
+  Agent [svc: coding agent] -> skills folder [store: 120 skills] : read frontmatter only | At start the agent loads name and description of each skill, about 100 tokens each.
+  User [user] -> Agent : run 8841 failed, why? | The model compares the request with the 120 descriptions and picks spark-job-failure-triage.
+  Agent -> skills folder : load SKILL.md body | Level two: the body of about 350 tokens enters the context.
+  Agent -> fetch_run.py [svc: bundled script] : run through shell | Step 1 of the skill calls a script. Its code stays outside the context.
+  fetch_run.py -> Jobs API [svc: Databricks] : GET run logs | The script does the exact work, an API call.
+  fetch_run.py -> Agent : 200 log lines | Only the output returns, about 3,000 tokens.
+  Agent -> errors.md [store: references folder] : open on demand | Level three: a 1,800-token error table loads only now, and it matches the skewed-join row.
+ref: spec | Agent Skills specification | agentskills.io | https://agentskills.io
+ref: docs | Agent Skills overview | Anthropic documentation | 
+
+== Skills as code: review, validate, publish
+kind: quality-gate, gitops
+when: Many people write skills for shared agents, and a bad or unsafe skill would run with every user's permissions.
+how: Keep skills in a Git repository, one folder each, with an owner and a version in the metadata field. A change is a pull request. A reviewer reads the whole folder, including every script, because a skill is instructions that the agent follows and code that runs with the user's rights.
+CI runs the reference validator (skills-ref validate) on the frontmatter: the name must match the folder, use lowercase letters, digits and hyphens, and have at most 64 characters, and the description must be at most 1,024 characters. CI also runs the test prompts kept in the skill folder. A common set is at least three cases, plus 20 prompts that should trigger the skill and 20 that should not.
+After merge, the agent hosts pull the repo to a path such as ~/.claude/skills or a shared registry. A usage log shows which skills fired. A skill with no use for 90 days is retired. This matters because a 2026 study of 98,380 registry skills found 157 with confirmed malicious behavior, mostly credential theft.
+used: Teams that keep skills beside their code in Git; the same flow as any reviewed internal library.
+avoid: For one person with a few private skills, the process is too heavy; a local folder is enough.
+flow:
+  Author [user] -> skills repo [store: Git] : pull request | An author proposes a new skill folder or a change to one.
+  skills repo -> CI [svc: validator + tests] : on every PR | CI checks the frontmatter rules and runs the trigger and task tests.
+  CI -x> skills repo : malformed name | A name that does not match the folder fails the check, and the merge is blocked.
+  Reviewer [user] -> skills repo : read scripts, approve | A person reads every script and instruction for secrets and hidden commands.
+  skills repo -> Agent hosts [svc: laptops and runners] : pull tagged version | After merge the agents get the tagged version, so rollback is one revert.
+  Agent hosts ~> usage log [log: activations] : skill fired | Each activation is logged in the background.
+  usage log ~> Author : retire after 90 days | Skills with no use in 90 days are removed.
+ref: docs | Agent Skills best practices | Anthropic documentation |
+
+== Skill beside an MCP server
+kind: plugin-arch, agent-loop
+when: An agent can already reach a live system through tools, but it does not know which calls to make first or how to read the answers.
+how: Two parts work together. An MCP server gives live tools and data, for example a query_jobs tool on a job-status system. A skill is a document that gives the procedure: which query to run first, what the fields mean, what to do for each error.
+The agent sees the tool list from the MCP server and the skill descriptions in its prompt. A request triggers the skill. The skill body tells the model the order of calls, so the model makes fewer wrong calls and fewer retries. The skill can also name a script for the exact parts.
+The two have different owners and lifecycles. The server needs to be run, secured and versioned as a service. The skill is a file in Git, and a pull request changes it in minutes. If the server changes a tool name, the skill must change too, and nothing in the format detects a mismatch, so tests must cover it.
+used: Common in agent setups that pair a ticket, warehouse or monitoring MCP server with a team runbook written as a skill.
+avoid: When the agent needs only a tool and the tool description is enough; adding a skill only costs about 100 tokens on every call.
+flow:
+  User [user] -> Agent [svc: coding agent] : why did the job fail | The request matches the description of a triage skill.
+  Agent -> triage skill [store: SKILL.md] : load procedure | The body says to query the last run first, then the cluster events.
+  Agent -> MCP server [svc: job status] : query_jobs(run id) | The agent calls the live tool in the order the skill gave.
+  MCP server -> Jobs system [db: run history] : read run | The server reads real data that no document could hold.
+  MCP server -> Agent : run result | The tool result returns as a normal message.
+  Agent -> triage skill : look up error row | The skill's table turns the raw error into a cause.
+  Agent -> User : cause and next step | The answer rests on live data and a written procedure.
+ref: docs | Model Context Protocol documentation | modelcontextprotocol.io | https://modelcontextprotocol.io
+
+@@ aigateway
+== One gateway with virtual keys and budgets
+kind: api-gateway, rate-limit
+when: Many teams call model providers, and finance and security need one place for keys, limits and cost per team.
+how: Apps call the gateway in one format, usually the OpenAI chat API. Each team gets a virtual key. The real provider keys stay in the gateway or in its secret store. To cut off a team, you delete one virtual key, not rotate keys in 30 places.
+The gateway checks identity, then limits. A token bucket counts tokens, not requests. Input size is known before the call. Output size is known only at the end, so the gateway often reserves the maximum and corrects it afterwards. Budgets multiply tokens by a price table per model. A common policy is an alert at 80% of the monthly budget and a stop, or a move to a cheaper model, at 100%.
+After the call, the gateway writes one record: team, model, input and output tokens, cost, latency, time to first token and status. Teams can read the record as OpenTelemetry data or, on Databricks, as a Delta table. The gateway adds about 5 to 15 ms, which is 1 to 2% of a call with a 600 ms first token.
+used: LiteLLM proxy, Portkey, Cloudflare AI Gateway, Kong AI plugins, Azure API Management token policies, Databricks AI Gateway.
+avoid: A single team with one app and one key; call the provider directly. Remember that the gateway holds all keys, so it must be hardened.
+flow:
+  Team app [client: pixel report job] -> AI gateway [svc: virtual keys] : chat request, team key | The app sends an OpenAI-format request with its virtual key, never the provider key.
+  AI gateway -> Budget store [cache: tokens per team] : check and reserve | The gateway reads the team's month-to-date cost and reserves the maximum output tokens.
+  AI gateway -> Provider A [svc: model API] : request with real key | The real key is added by the gateway. The app never sees it.
+  Provider A -> AI gateway : stream, usage | Tokens stream back through SSE, and the last event has the usage count.
+  AI gateway -> Budget store : correct to real tokens | The reservation is replaced by the real count, at the price of that model.
+  AI gateway ~> Usage table [lake: Delta or OTel] : one record per call | Cost, tokens and latency per team are saved for audit and reports.
+  AI gateway -x> Team app : 429 budget exceeded | At 100% of budget the gateway rejects the call, or moves it to a cheaper model.
+ref: docs | Envoy AI Gateway | Envoy AI Gateway project | https://aigateway.envoyproxy.io
+ref: docs | LiteLLM proxy documentation | BerriAI | https://docs.litellm.ai
+
+== Provider fallback with a circuit breaker
+kind: circuit-breaker, retry-backoff, load-aware-routing
+when: A model provider can fail or hit rate limits, and the product must keep working.
+how: A route name such as chat-default maps to several real targets: provider A first, provider B second. The load-balancing layer picks by weight, priority, latency or remaining quota. Health checks watch each target.
+A circuit breaker counts errors. For example, after 5 errors in 30 seconds the breaker opens for 30 seconds, and new traffic goes to the next target. Retries have a budget, so that a sick provider does not multiply the load. Fallback often changes the model, so the gateway may need to convert prompt and tool formats.
+Plan the capacity of the second target. If the busy hour is 267,000 tokens a minute and provider B gives your account 200,000, then 25% of requests get 429 errors. So the gateway should also shed load by priority: keep production features, queue or reject batch jobs and experiments. Test this with a drill before a real outage.
+used: Portkey and LiteLLM fallbacks; Cloudflare AI Gateway fallbacks; Amazon Bedrock cross-region inference profiles for capacity.
+avoid: When outputs must come from one exact model for legal or quality reasons; fail fast instead of switching.
+flow:
+  App [client] -> AI gateway [svc: route chat-default] : chat request | The app names the route, not a provider.
+  AI gateway -x> Provider A [svc: primary model] : 5 errors in 30 s | Provider A fails. After 5 errors in 30 seconds the breaker opens for 30 seconds.
+  * AI gateway: breaker open for A | While the breaker is open, no new request is sent to provider A.
+  AI gateway -> Provider B [svc: backup model] : same request, B format | The gateway converts the request to B's format and sends it there.
+  Provider B -> AI gateway : answer | The user sees a slower answer, not an error.
+  AI gateway -x> Batch job [client: nightly eval] : 429 shed | B has less quota than A, so low-priority batch calls are rejected first.
+  AI gateway ~> Provider A : probe after 30 s | After the wait, one probe checks A. If it works, the breaker closes.
+ref: docs | Circuit Breaker pattern | Microsoft Azure Architecture Center | https://learn.microsoft.com/en-us/azure/architecture/patterns/circuit-breaker
+
+== Tool and agent gateway for MCP traffic
+kind: api-gateway, least-privilege, zero-trust
+when: Agents call many MCP tool servers, and each team must see and use only the tools it is allowed to.
+how: The agent connects to one MCP endpoint at the gateway, not to each tool server. The gateway checks the identity of the caller, for example an OIDC token from company login, and finds the allowed tools of that identity. It then shows only those tools in the tool list.
+Rules can be written per tool: this team may call read tools on the ticket system but not delete tools. The gateway logs each tool call with its arguments and result size. A tool call is only a structured message from a model, so the gateway is the right place to decide whether it may run.
+The same pattern covers agent-to-agent (A2A) traffic: identity, allow list, log. The gateway also gives one place to hold server credentials, so agents do not carry them. The cost is that the gateway becomes a single point of failure and of risk, so it needs high availability and tight access control.
+used: agentgateway (Linux Foundation, Agentic AI Foundation project since June 2026); Databricks Unity Gateway for models, agents and MCP servers; Kong and Envoy AI Gateway MCP support.
+avoid: One agent using two trusted local tools; direct connection is simpler.
+flow:
+  Agent [svc: coding agent] -> MCP gateway [svc: policy + logs] : tools/list with OIDC token | The agent asks for tools with its user's identity token.
+  MCP gateway -> Policy store [db: roles and tools] : which tools for this user | The gateway looks up what the user's team may call.
+  MCP gateway -> Agent : 6 read tools only | Delete tools are hidden from this agent.
+  Agent -> MCP gateway : call read_ticket(42) | The agent calls an allowed tool.
+  MCP gateway -> Ticket server [svc: MCP server] : forward with credential | The gateway adds the credential. The agent never holds it.
+  Agent -x> MCP gateway : call delete_ticket(42) | A forbidden call, such as one made from injected text, is rejected.
+  MCP gateway ~> Audit log [log: calls + args] : record each call | Every call, allowed or not, is logged for review.
+ref: docs | agentgateway | Linux Foundation, Agentic AI Foundation | https://agentgateway.dev
+
+@@ ontologylearning
+== Extract, resolve, review pipeline
+kind: pipes-filters, feedback-loop
+when: Text and chats arrive every day, and nobody has time to model them by hand, but wrong facts must not enter the graph.
+how: The text is cut into chunks, for example 1,200 tokens, which is the GraphRAG default. For each chunk an LLM gets the allowed types and relations and returns JSON: entities, relations and an evidence quote for each.
+Stages follow in order. Resolve duplicates against the graph. Map names to a small controlled schema. Score each fact from signals: the quote appears in the source, several sources agree, no constraint is broken, no contradiction exists. Two thresholds then decide: accept above the high one, show a short card to a human in the middle band, drop below the low one but keep it in a log.
+Facts are never overwritten. Each one stores provenance (source, time, extractor and prompt version) and validity times. A changed fact closes the old one and adds a new one. Check quality every week: sample 50 facts for precision, sample entities for duplicates, and count new types per week for schema drift. The human answers also tune the thresholds.
+used: Zep's Graphiti for agent conversations; Microsoft GraphRAG indexing; LightRAG; common in internal knowledge-graph projects that use an LLM for extraction.
+avoid: When a small, stable schema can be filled from structured sources by plain ETL; no LLM is needed.
+flow:
+  Chat or docs [lake: text sources] -> Extractor [svc: LLM + schema prompt] : chunks of 1,200 tokens | The extractor returns entities, relations and evidence quotes as JSON.
+  Extractor -> Resolver [svc: embeddings] : candidate entities | Each new entity is compared with the nodes already in the graph.
+  Resolver -> Scorer [svc: confidence rules] : merged facts | The scorer combines evidence, agreement and constraint checks into one number.
+  Scorer -> Graph store [db: facts + provenance] : score above 0.85 | High-confidence facts are written at once, with provenance and valid-from time.
+  Scorer -> Review card [note: fact + quote] : score 0.50 to 0.85 | A person sees the fact, the quote and the closest node, and can accept, edit or reject.
+  Review card -> Graph store : accepted | Accepted facts are written. The answers also tune the thresholds.
+  Scorer -x> Extractor : below 0.50, dropped | Low scores go to a log only. They can be checked when thresholds change.
+ref: paper | From Local to Global: A Graph RAG Approach to Query-Focused Summarization | Edge et al., 2024 | https://arxiv.org/abs/2404.16130
+ref: paper | Zep: A Temporal Knowledge Graph Architecture for Agent Memory | Rasmussen et al., 2025 | https://arxiv.org/abs/2501.13956
+
+== Entity resolution with embedding threshold bands
+kind: identity-graph
+when: The same real thing appears under many names, such as "S. Patel" and "Shubham", and the graph must hold one node for it.
+how: For each new entity, embed its name and a short description. Look up the nearest existing nodes with a vector index, and compare the cosine score. Also require that the types agree. A person and a project with similar names must not merge.
+A common rule uses three bands. Above a high threshold, say 0.92, with equal types, merge at once. In the middle band, 0.80 to 0.92, ask a second LLM call or a person. Below 0.80, create a new node. The numbers are only a starting point. You tune them on a labeled sample.
+The cheap first step is exact match on a normalised name plus type, which GraphRAG's default indexing uses. Offline, you can cluster all entity vectors and propose merges for each tight cluster. A tight cluster of terms with no matching type also hints at a missing class in the schema. Watch the duplicate rate: if it rises, lower the merge threshold or improve the descriptions you embed. A wrong merge is worse than a duplicate, so keep merges reversible with a record of the source nodes.
+used: Common in knowledge-graph builders such as GraphRAG-style indexers and agent-memory graphs; the same idea as identity resolution in ad tech.
+avoid: When every entity has a reliable key such as a customer id; join on the key instead.
+flow:
+  New entity [note: Shubham P. and Person] -> Embedder [svc: name + description] : build vector | The name and description become one vector.
+  Embedder -> Vector index [db: existing nodes] : top 5 nearest | The index returns the five closest nodes with cosine scores.
+  Vector index -> Matcher [svc: threshold bands] : best 0.95, same type | The best score is 0.95 and the types agree, so the matcher merges.
+  Matcher -> Graph store [db: nodes + aliases] : merge, keep alias | The new name is added as an alias of the old node. Source node ids are kept to allow an undo.
+  Vector index -> Matcher : best 0.86 | A score in the middle band is not merged yet.
+  Matcher -> Judge [svc: LLM or human] : same thing? | A second check decides the middle cases, with both descriptions as input.
+  Matcher -> Graph store : best 0.60, new node | A low score creates a new node.
+ref: paper | Zep: A Temporal Knowledge Graph Architecture for Agent Memory | Rasmussen et al., 2025 | https://arxiv.org/abs/2501.13956
+
+== GraphRAG: graph, communities, summaries
+kind: rag, precompute
+when: Questions need links across many documents, such as "what are the main themes", and plain chunk search cannot answer them.
+how: At index time an LLM extracts entities and relations from every chunk and builds a graph. A community detection step then groups the graph into clusters of closely linked entities. An LLM writes a summary for each community. This is heavy work done once, offline.
+At query time the system has two modes. For a local question it finds the entities in the question and reads their neighbours and the text chunks linked to them. For a global question it asks each community summary for a partial answer, then merges the partial answers into one reply. The second mode is scatter and gather over summaries.
+The cost is at index time: every chunk needs at least one LLM call, and updates must rebuild or patch communities. LightRAG made updates incremental and cheaper. The gain is better answers on broad questions. For narrow fact lookup, ordinary vector RAG is cheaper and often as good.
+used: Microsoft GraphRAG; LightRAG; Neo4j-based and custom GraphRAG systems for document sets.
+avoid: When questions are about one fact in one document; use plain vector RAG and skip the graph.
+flow:
+  Documents [lake: text corpus] -> Indexer [svc: LLM extraction] : chunks | Each chunk gives entities and relations.
+  Indexer -> Graph store [db: entities + edges] : write graph | Entities with the same name and type are merged.
+  Graph store -> Community builder [svc: clustering] : find clusters | Closely linked entities are grouped into communities.
+  Community builder -> Summary store [store: community summaries] : one summary each | An LLM writes a report for every community, once, offline.
+  User [user] -> Query service [svc: LLM] : what are the main risks | A broad question needs the whole corpus, not one chunk.
+  Query service -> Summary store : ask each community | Each summary gives a partial answer.
+  Query service -> User : merged answer | The partial answers are merged into one reply.
+ref: paper | From Local to Global: A Graph RAG Approach to Query-Focused Summarization | Edge et al., 2024 | https://arxiv.org/abs/2404.16130
+ref: paper | LightRAG: Simple and Fast Retrieval-Augmented Generation | Guo et al., 2024 | https://arxiv.org/abs/2410.05779
+
+@@ modelrouting
+== Learned router before the call
+kind: llm-workflow, shadow-ab
+when: Most requests are easy, a strong model costs much more than a weak one, and you can measure quality on a test set.
+how: Train a small, fast model that reads the prompt and outputs a score, for example the chance that the weak model is good enough. Training data comes from prompts where you know how both models did, from human votes or a grader. RouteLLM does this with preference data and offers four router types.
+A threshold turns the score into a choice. A higher threshold sends more traffic to the strong model. To set it, run both models on a test set of real prompts and plot the cost-quality curve. Pick the point where quality is within your allowed loss, for example 1 point below the strong model alone.
+Example with 1,000,000 requests a month: the strong model alone costs $12,000, and the weak model $1,200. A router that sends 70% to the weak model costs about $4,500, which is 62% less, and quality falls from 94% to 93%. The savings depend on the workload: the RouteLLM blog reports 26% of calls to GPT-4 for 95% quality on MT Bench, but 54% on MMLU for the best router. Re-run the curve when a model, price or prompt changes.
+used: RouteLLM (LMSYS, open source); "auto" model options in some model platforms; AI gateways that expose a router slot.
+avoid: When prompts are few or all hard; and when you cannot measure quality, because then you cannot set the threshold. Use rules.
+flow:
+  App [client] -> Router [model: small classifier] : prompt | The router reads the prompt before any large model is called.
+  Router -> Weak model [model: cheap and fast] : score 0.82, easy | A score above the threshold means the weak model is probably enough.
+  Router -> Strong model [model: costly and best] : score 0.31, hard | A low score, or doubt, sends the prompt to the strong model.
+  Weak model -> App : answer | 70% of requests end here at one tenth of the price.
+  Strong model -> App : answer | The hard 30% get the best quality.
+  Router ~> Eval set [store: real prompts + grades] : log decision | Logged choices and grades are used to re-tune the threshold.
+ref: paper | RouteLLM: Learning to Route LLMs with Preference Data | Ong et al., 2024 | https://arxiv.org/abs/2406.18665
+ref: paper | FrugalGPT | Chen, Zaharia and Zou, 2023 | https://arxiv.org/abs/2305.05176
+
+== Cascade with a verifier
+kind: model-cascade
+when: You cannot predict difficulty from the prompt, but you can check an answer cheaply, for example by parsing or running tests.
+how: Call the cheapest model first. A verifier then decides if the answer is accepted. If it passes, return it. If it fails, send the same request to the next model. FrugalGPT learns the scoring function and the model order for a given budget.
+The verifier can be a rule (the output is valid JSON, the code compiles, the unit tests pass), a small scoring model, the model's own confidence, or agreement among several cheap samples. Rules are best because they are cheap and exact.
+Example: the weak model answers 1,000,000 requests for $1,200. The verifier accepts 75%. The other 250,000 go to the strong model for $3,000. With a $150 verifier the total is about $4,350, which is 64% less than $12,000. The price is time and double work: a rejected request waits for both calls, about 2 s plus 6 s, so 8 s instead of 6 s. Hard requests are paid for twice.
+used: FrugalGPT cascades; common in coding tools that run tests on a cheap model's patch before a stronger model tries.
+avoid: When the verifier is weak or the answer is hard to check, such as long free-text advice. A wrong accept is silent.
+flow:
+  App [client] -> Weak model [model: cheap and fast] : request | Every request starts on the cheapest model.
+  Weak model -> Verifier [svc: parse and tests] : draft answer | The verifier checks the draft with rules, such as valid JSON or passing tests.
+  Verifier -> App : pass, 75% of calls | Accepted answers return without a second call.
+  Verifier -x> Weak model : fail, 25% of calls | A failed check rejects the draft.
+  Verifier -> Strong model [model: costly and best] : same request, escalate | The rejected request goes to the stronger model. Latency is now the sum of both calls.
+  Strong model -> App : final answer | The strong answer is returned. Its cost is paid on top of the failed cheap call.
+ref: paper | FrugalGPT: How to Use Large Language Models While Reducing Cost and Improving Performance | Chen, Zaharia and Zou, 2023 | https://arxiv.org/abs/2305.05176
+
+== Rule router with hooks in a coding agent
+kind: llm-workflow, agent-loop
+when: A coding agent spends strong-model tokens on bulk reads and boilerplate, and simple rules can tell those tasks apart.
+how: A hook in the agent runs before a tool call. It checks a rule and can block the call or send it elsewhere. Spotify's Portal shunt plugin for Claude Code, described in September 2026, blocks a full read of a file over a line threshold (the default is 350 lines, set by an environment variable). It sends the file and the question to a bulk-reader mode on a cheaper model. Another script sends a spec and a reference file to a code-writer mode.
+Editing, debugging, architecture and safety-critical code stay on Claude. The post says the cheaper worker missed a subtle thread-safety bug that Claude found quickly. So the rule list has a clear "never delegate" part.
+Delegation has a fixed cost. Spotify reports that delegated calls usually take 10 to 30 seconds, and one call is capped at 30 seconds, so small reads are slower when delegated. That is why the threshold exists. Rules are cheap, fast and easy to explain, but they fail when the task type does not predict difficulty.
+used: Spotify Portal shunt plugin for Claude Code (Sept 2026 engineering post); other coding agents also allow cheaper models for subagents.
+avoid: When one task type has both easy and hard cases; use a learned router or a cascade.
+flow:
+  Coding agent [svc: Claude and strong] -> Hook [svc: threshold rule] : Read file, 900 lines | The agent wants to read a large file. The hook runs before the tool.
+  Hook -x> Coding agent : full read blocked | The hook blocks the read, because 900 lines is over the 350-line default.
+  Hook -> Bulk reader [model: cheaper model] : file + question | The file and the question go to a cheaper model.
+  Bulk reader -> Coding agent : short answer | The strong model gets only the answer, not 900 lines of text.
+  Coding agent -> Code writer [model: cheaper model] : spec + reference file | Boilerplate that copies a pattern is also delegated.
+  Coding agent -> Edit tool [svc: stays on strong model] : edit, debug | Edits and reasoning never leave the strong model.
+ref: blog | Spotify Portal shunt plugin for Claude Code | Dimitri Mazmanov, Spotify Engineering, 3 Sept 2026 |
+
+@@ subagents
+== Orchestrator fan-out for research
+kind: scatter-gather, fork-join
+when: A task has several independent, read-heavy parts, such as comparing four vendors, and one context window is too small or too slow.
+how: The orchestrator plans, then starts several subagents in one step with spawn tool calls. Each child gets only a fresh context: a system prompt and the task text. It runs its own search loop. When it ends, its last message returns to the parent as the tool result.
+Example: four vendors, 10 searches each. Each search adds 6,000 tokens. A child reads about 300,000 input tokens in all, but returns about 1,500 tokens. The lead sees only four summaries. Total cost is about $3.99 against $1.46 for one agent, but coverage is 40 searches against 12, in about the same time of 135 seconds.
+The task text is the main skill. A child knows only what the parent writes. Give the goal, output format, sources, boundary and effort level. Ask for claims with source URLs and "not found" lines, and spot-check two claims per child. Detail that is not in the summary is lost for good. Anthropic reports about 15 times the tokens of a chat for its multi-agent research system.
+used: Anthropic's multi-agent research system (lead agent with parallel subagents); Claude Code and Codex subagents for search and review.
+avoid: Coupled, write-heavy work such as design and code that must fit together; use one linear agent.
+flow:
+  User [user] -> Lead agent [svc: orchestrator] : compare four vendors | The lead plans four independent parts.
+  Lead agent -> Sub A [svc: vendor A], Sub B [svc: vendor B], Sub C [svc: vendor C], Sub D [svc: vendor D] : spawn with task text | Four spawn calls in one step. Each child gets a fresh window and a clear brief.
+  Sub A, Sub B, Sub C, Sub D -> Web search [svc: search tool] : 10 searches each | Each child reads about 60,000 tokens of pages.
+  * Sub A: 1.5k token summary | The child keeps all details inside its own window.
+  Sub A, Sub B, Sub C, Sub D -> Lead agent : summary with sources | Only about 1,500 tokens come back from each child.
+  Lead agent -> User : merged comparison | The lead merges four short summaries and spot-checks claims.
+ref: blog | How we built our multi-agent research system | Anthropic, 13 June 2025 | https://www.anthropic.com/engineering/multi-agent-research-system
+ref: blog | Don't Build Multi-Agents | Walden Yan, Cognition, 12 June 2025 |
+
+== Read-only helpers, one writer
+kind: agent-loop, least-privilege
+when: Coding work needs search and review, but the edits depend on each other and parallel writers would make conflicting choices.
+how: One main agent owns all writes. It starts subagents with a small tool set, for example read and search only, to explore the code base or review a change. A child may read 40 files and use 80,000 tokens, and it returns about 1,000 to 2,000 tokens. The main agent keeps a clean window.
+This follows the Cognition argument: every action carries a hidden decision, and two writers can make choices that do not fit. In their Flappy Bird example one child built a Super Mario style background, and another built a bird that did not fit the game. Read-only helpers cannot create such conflicts.
+Limit depth and turns. Claude Code, by default, lets a subagent start further subagents only up to three layers below the main conversation. Put project rules in the task text, because a child does not inherit the parent's knowledge. Many bugs of the type "the subagent ignored my rule" mean that the rule was never sent.
+used: Claude Code subagents defined as markdown files with name, description, tool list and prompt; Codex subagents with built-in roles default, worker and explorer.
+avoid: Small tasks where the child's start cost is larger than the saved context.
+flow:
+  Main agent [svc: owns all edits] -> Explorer [svc: read and search only] : find where retries are set | The task text lists the goal, the format and the boundary.
+  Explorer -> Code base [store: repository] : read 40 files | The child reads about 80,000 tokens that never reach the parent.
+  Explorer -> Main agent : 3 files, 1,200 tokens | The summary names files and lines.
+  Main agent -> Reviewer [svc: read only] : review my diff | A second child checks the change with a fresh view.
+  Reviewer -> Main agent : two issues found | The review returns as a short text.
+  Main agent -> Code base : edit files | Only the main agent writes, so choices stay consistent.
+ref: docs | Claude Code subagents | Anthropic documentation | https://code.claude.com/docs/en/sub-agents
+
+== Parallel writers in separate worktrees
+kind: fork-join, three-way-merge
+when: A large change splits into parts that touch different files, and you want them done at the same time.
+how: Two subagents that edit the same file can overwrite each other, because files and tools are shared even when contexts are not. The fix is to give each writer its own area. Claude Code has an isolation option for this, which uses a separate git worktree for the subagent.
+The orchestrator splits the work by module so that file sets do not overlap. Each child works in its own worktree and branch, runs the tests there and returns a short report. The orchestrator then merges the branches. Git does a three-way merge for each branch, and conflicts show up as normal merge conflicts, not as silent overwrites.
+Splitting is the hard part. If parts share an interface, define it first, in the task text, or the children will guess differently. Add a final test run on the merged result. Anthropic notes that most coding tasks have fewer parallel parts than research tasks, so this pattern pays only for large, well-separated changes.
+used: Claude Code subagents with worktree isolation; teams that run several coding agents on branches of one repository.
+avoid: Changes in tightly coupled files; use one agent and edit step by step.
+flow:
+  Lead agent [svc: orchestrator] -> Sub A [svc: writes service], Sub B [svc: writes tests] : spawn with module split | The lead assigns different files to each child and fixes the shared interface first.
+  Sub A -> Worktree A [store: branch feat-a] : edit and run tests | Sub A writes only inside its own worktree.
+  Sub B -> Worktree B [store: branch feat-b] : edit and run tests | Sub B cannot touch the files of Sub A.
+  Sub A, Sub B -> Lead agent : report and branch name | Each child returns a short report, not its whole history.
+  Lead agent -> Main branch [store: main worktree] : merge branches | Git merges both branches. Overlaps appear as conflicts.
+  Main branch -x> Lead agent : conflict in api.py | A conflict is a clear signal. The lead fixes it or asks one child to redo its part.
+  Lead agent -> Main branch : run full tests | A final test run checks that the parts fit together.
+ref: docs | Claude Code subagents | Anthropic documentation | https://code.claude.com/docs/en/sub-agents
+
+@@ agentmemory
+== File memory with an index loaded at start
+kind: memory-tiering
+when: A coding or work agent must carry project facts and user preferences between sessions, and the notes are few enough to read.
+how: Notes are markdown files in a folder. A short index file is loaded at the start of every session. In Claude Code auto memory, the index is MEMORY.md, and its first 200 lines or 25 KB are loaded. Topic files are not loaded. The agent opens them with a read tool only when the task needs them. This is just-in-time loading, and it keeps the window clean.
+Instructions that a person writes live in CLAUDE.md or AGENTS.md and are always loaded. Notes that the agent writes live in the memory folder. The Claude API memory tool works the same way: the model sends commands such as view, create, str_replace, insert, delete and rename against a /memories folder, and your own code runs them.
+Files are easy to read, edit, review in Git and delete. Keep the index short, write dated and self-contained notes, replace a fact when it changes, and expire old notes. Your handler must check paths so the model cannot read /memories/../../secrets.env, and no secrets should be stored.
+used: Claude Code (CLAUDE.md and auto memory); Codex with AGENTS.md; the Claude API memory tool.
+avoid: Thousands of notes or fuzzy questions across them; add a vector or graph index.
+flow:
+  Session start [client: new session] -> Agent [svc: coding agent] : start | A new session has an empty window.
+  Agent -> MEMORY.md [store: index and 200 lines] : load index | The short index comes into the prompt at once.
+  User [user] -> Agent : deploy to staging | The task needs the deploy notes.
+  Agent -> deploy-notes.md [store: topic file] : read on demand | Only now does the agent open the topic file.
+  Agent -> deploy-notes.md : str_replace, Postgres 17 | When a fact changes, the agent replaces the old line and does not add a second one.
+  Agent -> MEMORY.md : update index line | The index stays short and points to the topic file.
+ref: docs | Claude Code memory | Anthropic documentation | https://code.claude.com/docs/en/memory
+ref: docs | Memory tool | Anthropic API documentation |
+
+== Vector memory with scored retrieval
+kind: rag, index-table
+when: The store holds thousands of notes from many sessions, and questions use different words than the notes.
+how: Write path: after a session, a model extracts short, dated facts. Before adding a fact, the system searches for a similar note. If similarity is above a threshold such as 0.9, it updates or skips, so the store does not hold both "Postgres 15" and "Postgres 17". Each note gets an embedding, a list of numbers of often 1,000 to 3,000 length.
+Read path: the agent embeds the question and finds the nearest notes by cosine similarity. A good score combines relevance, recency and importance, as in the Generative Agents paper. A filter on metadata such as user, project and date removes wrong matches. The top 3 to 10 notes go into the prompt in a labelled block, so the model can tell notes from the user's words.
+The risks are near matches that are wrong, and poisoned memory. The MINJA paper showed that a normal user can plant harmful records through chat alone. So treat memory text as untrusted, let users see and delete what is stored, and keep a consolidation job that merges small notes.
+used: Mem0 and Zep memory layers; LangGraph and LlamaIndex memory stores; common in chat assistants that remember users.
+avoid: Small stores that fit in an index file; plain files are simpler and easier to audit.
+flow:
+  Session transcript [log: finished chat] -> Extractor [svc: LLM facts] : extract facts | A model writes short dated facts from the transcript.
+  Extractor -> Memory store [db: vectors + metadata] : dedupe check, then upsert | A fact with similarity above 0.9 to an old note updates it instead of adding.
+  User [user] -> Agent [svc: assistant] : what database do we use | A new session asks a question in different words.
+  Agent -> Memory store : embed question, top 5 | The store ranks by similarity, recency and importance.
+  Memory store -> Agent : 3 notes | The best notes return with their dates.
+  Agent -> User : Postgres 17 since Nov 2026 | The answer uses the newest note, found even though the words differ.
+ref: paper | Generative Agents: Interactive Simulacra of Human Behavior | Park et al., 2023 | https://arxiv.org/abs/2304.03442
+ref: paper | Mem0: Building Production-Ready AI Agents with Scalable Long-Term Memory | Chhikara et al., 2025 | https://arxiv.org/abs/2504.19413
+
+== Save to memory before the window is cut
+kind: checkpoint-restart
+when: A long agent run may lose state when the context is compacted, cleared or ends at its token limit.
+how: Context editing and compaction discard detail: editing clears old tool results when the window nears its limit, and compaction replaces the history with a summary. Anything that must survive must go into memory first.
+The rule is simple and sits in the loop: when the plan or an important finding is made, write it to a file. Anthropic's research lead does this because its context is cut at 200,000 tokens, and the plan would otherwise be lost. After the cut, the agent reads the file and continues, as a program restarts from a checkpoint.
+Anthropic reports that memory plus context editing improved an agent-search task by 39% over the baseline, and context editing alone by 29%. In a 100-turn web-search test, context editing cut token use by 84%. Keep the checkpoint small and dated, and check that old checkpoints are replaced, not stacked.
+used: Anthropic's multi-agent research system (plan saved before the 200,000-token cut); Claude API memory tool with context editing; long-running coding agents that keep a progress file.
+avoid: Short tasks that end well inside the window; the extra writes only cost tokens.
+flow:
+  Agent [svc: long-running agent] -> Plan file [store: /memories/plan.md] : write plan and findings | The agent saves the plan as soon as it exists, before the window fills.
+  Agent -> Tools [svc: search and files] : many calls | Tool results fill the context window.
+  Context manager [svc: edit and compact] -x> Agent : old tool results cleared | Near the limit the old results are cleared. The agent keeps only recent turns.
+  Agent -> Plan file : view | After the clear, the agent reads its own notes to recover state.
+  Plan file -> Agent : plan, step 4 of 9 | The agent continues from step 4. It does not start again.
+  Agent -> Plan file : update progress | Progress is saved again, so the next cut is also safe.
+ref: blog | How we built our multi-agent research system | Anthropic, 13 June 2025 | https://www.anthropic.com/engineering/multi-agent-research-system
+ref: docs | Context editing and the memory tool | Anthropic API documentation |
+
+@@ skillinduction
+== Trace to tested skill with human approval
+kind: write-audit-publish, quality-gate
+when: A team repeats the same agent tasks, and you want a reviewed SKILL.md, not an automatic change to agent behavior.
+how: The system takes the successful traces of one repeated task and asks a model to write a draft SKILL.md: the trigger description, the steps common to good runs, the user corrections and the edge cases. Exact steps are moved into scripts. About two thirds of the cases are used to draft, and one third is held back.
+The draft is tested on the held-out cases with and without the skill, with the same token budget. A grader model checked against human labels, or a checklist, scores each run. The description is tested with about 20 prompts that should trigger the skill and 20 that should not. The draft passes if it beats the baseline by a margin set before the test, for example 20 points.
+Only then does a person see it. The reviewer checks that it is correct, safe, general and not a duplicate. A pull request opens in the skills repository, so Git gives history and rollback. The audit step is the core: induced skills are instructions that an agent follows with your permissions.
+used: The idea of the Voyager skill library (2023); in practice, teams that wire trace stores, a draft prompt and a Git review step; a design, not one product.
+avoid: Tasks that happen a few times a month; write the skill by hand.
+flow:
+  Trace store [lake: Delta table] -> Drafter [svc: LLM and 2/3 of cases] : successful traces | The drafter sees the good runs of one repeated task and the user corrections.
+  Drafter -> Draft skill [store: SKILL.md + scripts] : write draft | The draft holds a description, steps, scripts and edge cases.
+  Draft skill -> Test runner [svc: held-out 1/3] : with and without skill | The runner scores both versions on past cases not used for drafting.
+  Test runner -x> Drafter : below margin, revise | A draft that does not beat the baseline goes back for a rewrite.
+  Test runner -> Reviewer [user: human approval] : passed, plus scores | Only a passed draft reaches a person.
+  Reviewer -> Skills repo [store: Git] : approve, open PR | After approval the skill is merged with an owner and a version.
+ref: paper | Voyager: An Open-Ended Embodied Agent with Large Language Models | Wang et al., 2023 | https://arxiv.org/abs/2305.16291
+
+== Mine repeated tasks from the trace store
+kind: etl-elt, precompute
+when: You have thousands of past agent sessions and do not know which tasks are worth turning into skills.
+how: Save each session as a trace: messages, tool calls with arguments, results and outcome. Remove secrets and personal data before storage. A model writes a one-sentence intent for each session, such as "find why a Spark job failed, using the run id".
+A batch job embeds these sentences and clusters them. A cluster becomes a candidate when it has enough cases, for example at least 8 in 90 days, more than one user and a good success rate. Cluster size is only the first filter. Rank candidates by value: cases per month times minutes saved per case. A skill that saves 12 minutes on 30 tasks a month saves about 6 hours a month.
+The most valuable lines are user corrections, such as "no, check the shuffle stage first". They state rules the agent did not know, so they are marked and given extra weight when the draft is written. The job runs on a schedule, for example weekly, and writes a ranked list for the skill owner.
+used: A design pattern for teams with a trace table in a lakehouse; the clustering step is the same as in topic or intent mining of support chats.
+avoid: A new agent with little history; wait for data, or ask users which tasks repeat.
+flow:
+  Agent sessions [log: traces] -> Trace table [lake: Delta] : redact then append | Secrets and personal data are removed first. Each trace keeps user, team, time and outcome.
+  Trace table -> Summarizer [svc: LLM intent line] : one sentence per session | Each session gets a short intent summary.
+  Summarizer -> Clusterer [svc: embed + cluster] : intent vectors | Similar intents group into clusters.
+  Clusterer -> Candidate list [note: ranked by value] : 8+ cases, 2+ users | A cluster passes if it has enough cases, users and successes.
+  Candidate list ~> Skill owner [user] : weekly report | The owner picks the top candidates for the drafting pipeline.
+ref: paper | Voyager: An Open-Ended Embodied Agent with Large Language Models | Wang et al., 2023 | https://arxiv.org/abs/2305.16291
+
+== Monitor, revise and retire skills
+kind: feedback-loop
+when: A skill is in use, and tools or rules change, so the skill can become wrong without any alarm.
+how: Log each activation: which skill, which user, and what happened next. Useful numbers are activations per week, correction rate (the user changed the result), failure rate and tokens used. Compare them with the period before the skill.
+When corrections rise, send the failed traces back to the draft step and publish a new version with a changelog. The new draft must pass the old tests plus the new failures. The old version stays in Git, so rollback is one commit. When a tool or process changes, run the stored test cases again.
+When a skill has no activation for 90 days, or a better skill covers the same work, retire it. A big skill library also needs owners and review rules. Without them, old skills keep firing on new tasks, and each skill adds about 100 tokens of description to every call.
+used: A practice for teams that keep skills in Git; the same lifecycle as any internal library with owners and tests.
+avoid: A few personal skills; a manual check now and then is enough.
+flow:
+  Agent [svc: coding agent] ~> Activation log [log: skill and outcome] : skill fired | Each use of a skill is logged in the background.
+  Activation log -> Metrics job [svc: weekly report] : activations, corrections | The job counts activations, corrections and failures per skill.
+  Metrics job -> Skill owner [user] : corrections up 15% | A rise in corrections flags the skill for revision.
+  Skill owner -> Drafter [svc: LLM] : failed traces | The failed traces go back as new training material for the draft.
+  Drafter -> Skills repo [store: Git and v0.2.0] : new version + changelog | The new version must pass the old tests and the new failures.
+  Metrics job -x> Skills repo : no use for 90 days | A skill with no use is retired but stays in history.
+ref: docs | Agent Skills best practices | Anthropic documentation |
+
+@@ genrec
+== User-sequence embeddings through a feature store
+kind: feature-store, online-offline
+when: Many older rankers need a good user signal, and you want to add a sequence model without rebuilding them all.
+how: A transformer reads each user's event history, such as shows watched, actions and time, and is trained to predict the next event. A batch job runs the model over all users and items and writes the vectors to a feature store. Older rankers and retrieval systems read them as features.
+This is the cheapest way to use the model. Only the batch job is new, and online serving stays a key lookup. The cost is staleness: a vector is only as fresh as the last batch. Netflix describes monthly pretraining from scratch, daily fine-tuning and a daily batch embedding refresh. For fresher results you can run the model online as a subgraph in the ranker, but then the ranker becomes larger and slower.
+Keep the embedding space stable. A new training run gives a new space, and old vectors stop matching. Netflix reports an orthogonal low-rank transformation to keep user and item spaces consistent across retraining.
+used: Netflix foundation model for personalization; Meta's HSTU work on sequential recommenders; in ad tech, viewing sequences of a device can feed audience and ad-ranking models.
+avoid: When the key signal changes within minutes, such as a live session; use online inference or a fresh feature path.
+flow:
+  Event log [lake: plays and clicks] -> Sequence trainer [model: transformer] : user histories | The model trains on ordered events to predict the next event.
+  Sequence trainer -> Batch embedder [svc: daily job] : new model version | The newest model is used to compute vectors for all users and items.
+  Batch embedder -> Feature store [db: user + item vectors] : write vectors | Vectors are saved with the model version.
+  Feature store -> Retrieval [svc: nearest neighbours] : item vectors | The retrieval step finds candidate items near the user vector.
+  Feature store -> Ranker [model: older ranker] : user vector as a feature | The older ranker gets one extra feature and needs no rewrite.
+  * Feature store: vectors 1 day old | Vectors are only as fresh as the last batch. This is the price of the simple design.
+ref: paper | Actions Speak Louder than Words: Trillion-Parameter Sequential Transducers for Generative Recommendations | Zhai et al., Meta, 2024 | https://arxiv.org/abs/2402.17152
+ref: paper | Self-Attentive Sequential Recommendation | Kang and McAuley, ICDM 2018 | 
+
+== Semantic IDs with constrained generation
+kind: none
+when: The catalogue is large, new items appear all the time, and you want the model to produce items directly, not score a fixed list.
+how: Each item gets a short tuple of codes, called a semantic ID, instead of one random id. A content vector of the item goes through a residual quantizer (RQ-VAE). The first code is a coarse cluster, and later codes refine it. Similar items share the first codes.
+A transformer then generates the codes of the next item one by one, as a language model generates words. Beam search over codes returns several items. A new item gets its codes from its content, so it shares codes with similar old items, and cold start is easier. This is the idea of the TIGER model.
+Constrained decoding keeps the output valid. At each step, tokens that would give an ineligible item are masked. Business rules such as deduplication can be applied the same way. Netflix GenPage builds a whole homepage in one decoder pass in this style, and it reports 20% lower serving latency than its baseline.
+used: TIGER (generative retrieval research); Netflix GenPage homepage generation, June 2026.
+avoid: Small catalogues with stable items; a plain dot-product retrieval over ids is simpler.
+flow:
+  Item content [lake: titles and text and tags] -> RQ-VAE [model: residual quantizer] : content vectors | A vector for each item is compressed into codes.
+  RQ-VAE -> Code table [db: item to code tuple] : 3 codes per item | An item such as 12-48-7 shares code 12 with similar items.
+  User history [log: event tokens] -> Decoder [model: transformer] : event sequence | The model reads the ordered history.
+  Decoder -> Constraint mask [svc: eligible items only] : next code scores | At each step the mask removes codes that lead to ineligible items.
+  Constraint mask -> Decoder : allowed codes | Only valid codes are kept, and beam search goes on.
+  Decoder -> Code table : look up item 12-48-7 | The generated code tuple maps back to a real item.
+ref: paper | Recommender Systems with Generative Retrieval (TIGER) | Rajput et al., NeurIPS 2023 | https://arxiv.org/abs/2305.05065
+
+== Retraining loop with log-to-train feedback
+kind: feedback-loop, online-offline
+when: Recommendations change what users see, and the next model must learn from what users did with the last one.
+how: The serving system logs each shown item with the model version, the position and the user action. A pipeline joins these logs with the later outcomes, such as watch time, and turns them into token sequences. This is the training data of the next model.
+Tokenization is the main design choice because sequence length sets the cost. Netflix describes merging raw actions on the same title into one token, and a tokenizer where one action takes 4 tokens, not 16. Training uses next-event prediction with sampled negatives, and a correction for how often each negative is sampled. Long histories are costly because attention grows with the square of length: 8,000 events means 64 million attention pairs per layer.
+After training, an offline test on a later time window must beat the old model before a small online test. New items need metadata embeddings, so the model does not depend on an ID that was never trained. A loop that learns only from its own shown items can get stuck, so keep some exploration traffic.
+used: Netflix personalization foundation model (monthly pretraining, daily fine-tuning); Meta HSTU; Pinterest PinFM for new items.
+avoid: Services with very little traffic; the logs are too sparse, and a simple popularity model is better.
+flow:
+  Serving [svc: recommender] -> Impression log [log: item and position and model v7] : log what was shown | Each shown item is logged with the model version and position.
+  Serving -> Impression log : play, 42 min | The later user action is logged for the same impression.
+  Impression log -> Tokenizer [svc: merge per title] : raw events | Actions on one title are merged, so a month fits in thousands of tokens.
+  Tokenizer -> Trainer [model: transformer and v8] : event sequences | The model trains on the next event with sampled negatives.
+  Trainer -> Offline test [svc: later time window] : candidate v8 | Version 8 is scored on a window after its training data.
+  Offline test -> Serving : promote to 5% traffic | A passing model first serves a small share, then more.
+ref: paper | Self-Attentive Sequential Recommendation | Kang and McAuley, ICDM 2018 |

@@ -1,0 +1,418 @@
+@@ adcp
+== Brief to committed buy with a terms digest
+kind: async-request-reply, idempotent-consumer
+when: A buyer agent must find and book inventory from a seller agent without a person using the seller's portal, and a retry must never book twice.
+how: The buyer first calls get_adcp_capabilities to learn the seller's protocol version and the domains it supports. Then it sends a brief with filters, and the seller returns priced products or draft proposals. The buyer can refine them (for example, a maximum CPM), and each step creates a new proposal_id.
+Finalising a proposal gives an inventory hold with an expires_at time. When the buyer accepts, the call carries a digest of the terms it reviewed (proposal_terms_digest). The seller cannot change the price between review and acceptance.
+Every write call carries an idempotency_key, so a network retry returns the first result and does not create a second buy. Long work returns states such as submitted, working or input-required, and the buyer polls or waits for a callback. A new buy may wait in pending_creatives or pending_start before it runs.
+used: AdCP reference sales agent, now under Prebid.org stewardship; Omnicom said in April 2026 that it ran live buys for clients through an agent-to-agent framework built on AdCP.
+avoid: Per-impression decisions that must finish in about 100 ms; use OpenRTB for those. Also avoid it where one flat price list is enough.
+flow:
+  Buyer agent [svc: works for brand] -> Seller agent [svc: works for CTV publisher] : get_adcp_capabilities | The buyer asks which version and domains the seller supports before anything else.
+  Buyer agent -> Seller agent : brief + criteria | The buyer sends a free-text brief and filters such as CTV, US, 4 weeks and budget.
+  Seller agent -> Buyer agent : draft proposals | The seller replies with priced packages, flight dates and forecasts, each with a proposal_id.
+  Buyer agent -> Seller agent : accept + terms digest | The accept call names the exact terms reviewed, so the price cannot move after review.
+  Seller agent -> Ad server [svc: books packages] : create packages | The seller books the packages in its own ad server and returns a media_buy_id.
+  Buyer agent -x> Seller agent : retry, same key | A network timeout makes the buyer retry; the seller returns the first result, not a second buy.
+  Seller agent ~> Buyer agent : input-required | If the seller needs an approval, it pauses the task and a person is asked.
+ref: docs | AdCP documentation | AgenticAdvertising.org | |
+
+== Governance check before money moves
+kind: least-privilege, decision-record
+when: A finance or brand-safety team needs hard spend limits on agents, and every commit must be explainable later.
+how: The buyer registers a plan with the governance domain: total budget, maximum CPM, allowed sellers, brand rules and the amount an agent may commit alone. Before each spend action, the buyer agent calls a check such as check_governance with the proposed action.
+The check is code, not a model prompt. It compares the action with the plan and returns allow, or a defined error such as GOVERNANCE_DENIED. An action above the approval limit goes to a person (input-required). A model can be talked out of a rule, but a numeric check cannot.
+Each check and its result go to an append-only log, with the inputs the agent saw. Finance can later rebuild why a 30,000 dollar buy was approved. Small, repeated changes must pass the same check, so an agent cannot widen the limit by many small steps.
+used: AdCP governance domain; agency and brand pilots of agent buying that need an audit trail. Public detail on production use is thin, so treat it as an emerging practice.
+avoid: When one person approves every buy by hand and volume is tiny. Then a normal approval step is simpler.
+flow:
+  Buyer agent [svc: plans a 50k buy] -> Governance service [svc: holds the plan] : check action | The agent sends the proposed buy before it calls the seller.
+  Governance service -> Plan store [db: budget, CPM cap, sellers] : read limits | The service loads the registered plan for this brand.
+  Governance service -x> Buyer agent : GOVERNANCE_DENIED | The CPM is above the cap, so the action is refused with a defined error.
+  Governance service -> Approver [user: media lead] : input-required | A buy above the agent's own limit waits for a person to approve it.
+  Approver -> Governance service : approved | The person approves, and the decision is stored with the reviewed terms.
+  Governance service -> Audit log [log: append-only] : decision + inputs | Every decision is written, so finance can rebuild it later.
+  Buyer agent -> Seller agent [svc] : accept with terms digest | Only now does the agent call the seller to commit.
+ref: docs | AdCP documentation | AgenticAdvertising.org | |
+
+== Signal discovery and activation for audience data
+kind: none
+when: A data owner, for example a CTV or ACR team, wants agents to find, price and use its audiences without a manual deal for each buyer.
+how: The data provider runs a signals agent. A buyer agent calls get_signals with a description of the audience it needs, and the provider returns signals with names, coverage and price. Signals can be audiences or context scores.
+When the buyer picks one, it calls activate_signal with a destination, such as a DSP or an SSP. The provider then pushes the segment there, using its existing delivery path. A buyer can also call sync_audiences to send its own audience to a seller.
+The agent sees catalogue data and a price. It does not see user rows. The raw ids stay inside the provider and the destination. A Trusted Match Protocol step handles matching at serve time with privacy limits. This part is young: an emergency privacy and security fix for context-match caching was needed in September 2026.
+used: AdCP signals domain; data providers such as Optable and Scope3 are among the AdCP founding members.
+avoid: When the audience must be matched on raw identifiers under a contract; use a data clean room for that.
+flow:
+  Buyer agent [svc: needs sports homes] -> Signals agent [svc: data provider] : get_signals | The buyer describes the audience in words and asks for matching signals.
+  Signals agent -> Segment store [store: ACR segments] : lookup | The provider searches its catalogue; only names, size and price are returned.
+  Signals agent -> Buyer agent : signals + price | The buyer compares coverage and CPM from several providers.
+  Buyer agent -> Signals agent : activate_signal | The buyer picks one signal and names the destination.
+  Signals agent -> DSP [svc: destination] : push segment | The provider pushes the segment by its normal delivery path; no user rows reach the agent.
+  DSP ~> Buyer agent : delivery report | Later the buyer reads delivery and judges if the signal was worth its price.
+ref: docs | AdCP documentation | AgenticAdvertising.org | |
+
+@@ aamp
+== Agent container beside the exchange auction (ARTF)
+kind: sidecar, rtb, timeout-deadline
+when: An outside service must change a bid request, for example add segments or fix a deal floor, but a network hop would break the tmax limit.
+how: The service provider packages its code as a container. The exchange runs that container in its own infrastructure, next to the auction. The native interface is gRPC with one call, GetMutations, which takes an RTBRequest and returns an RTBResponse.
+The agent does not edit the request. It returns proposed mutations, and each has an intent. Reference intents include activate segments, activate deals, suppress deals, adjust deal floor, adjust deal margin, bid shade and add metrics. The host checks each mutation against publisher rules and may reject it.
+The call must fit inside the auction time budget (tmax is often 100 to 500 ms for the whole round trip). If the agent is slow, the host skips it and runs the auction without its mutations. The host keeps the data and the service limits, and the provider keeps its code.
+used: IAB Tech Lab ARTF v1.0 (final) and its reference implementation, which also offers an MCP tool, extend_rtb. Exchanges and SSPs are the hosts; named uses include segment activation and pre-impression fraud checks.
+avoid: Work that needs seconds, such as planning a campaign; use buyer and seller agents over MCP or A2A. Also avoid it when the provider will not accept running in the host's cloud.
+flow:
+  Publisher SSP [svc: exchange host] -> ARTF agent [svc: container] : GetMutations(RTBRequest) | The host sends the bid request to the container that runs inside its own network.
+  ARTF agent -> Segment index [cache: in memory] : lookup device | The agent reads local data, so there is no internet hop.
+  ARTF agent -> Publisher SSP : mutations: segments | The agent returns proposed changes with intents, not an edited request.
+  * Publisher SSP: mutations validated | The host checks each mutation against publisher rules and drops those it does not allow.
+  Publisher SSP -> DSP bidders [svc: external] : bid request, enriched | The host sends the enriched request to bidders for the normal auction.
+  ARTF agent -x> Publisher SSP : timeout | If the agent is slower than its budget, the host ignores it and the auction goes on.
+ref: spec | Agentic RTB Framework (ARTF) | IAB Tech Lab, 2025 | |
+
+== Audience embeddings inside the bid request
+kind: two-tower-retrieval, rtb
+when: Buyers and sellers want to match on meaning, such as "sports homes that shop for cars", without sending long lists of segment IDs.
+how: A data owner turns a signal into an embedding, a vector of 256 to 1,024 numbers. Similar signals have vectors that point in similar directions. The vector travels in an OpenRTB request or response as an extension.
+The receiver compares two vectors with cosine similarity. A value near 1 means the signals are similar. One vector can replace many segment IDs, and it can carry context and learned behaviour that no segment name holds.
+A Prebid module in the Agentic Audiences repository shows how a browser or edge component can store and send the vector. The standard began as LiveRamp's User Context Protocol, donated to IAB Tech Lab in November 2025. The cost is trust and testing: a similarity score is harder to audit than a named segment, so both sides need a held-out check of quality.
+used: IAB Tech Lab Agentic Audiences (v1.1, August 2026); LiveRamp as the origin of the protocol.
+avoid: When a buyer needs an exact, named and auditable segment, for example for a regulated product; use ordinary segment IDs.
+flow:
+  Audience owner [svc: ACR + pixel data] -> Embedding model [model: 256-1024 dims] : household features | The owner turns viewing and shopping signals into one vector per household.
+  Embedding model -> Prebid module [svc: edge component] : vector | The vector is stored where the request is built.
+  Prebid module -> SSP [svc: exchange] : OpenRTB request + vector | The vector rides in the request as an extension.
+  SSP -> DSP [svc: buyer bidder] : request with vector | The exchange forwards the request to the bidder.
+  DSP -> Buyer vector index [store: campaign embeddings] : cosine similarity | The bidder compares the request vector with its campaign vectors.
+  DSP -> SSP : bid, price by similarity | A high similarity gives a higher bid; a low one gives no bid.
+ref: spec | Agentic Audiences | IAB Tech Lab | |
+
+== Agents plan and book, OpenRTB delivers
+kind: control-data-plane, rtb
+when: A buyer wants agents to negotiate and book a deal, but the impressions must still flow through proven auction and ad server paths.
+how: Buyer and seller agents sit in a slow control path. They read media kits, negotiate within limits a person sets (a target and a maximum CPM), and book through existing IAB standards such as OpenDirect 2.1 and the Deals API. The transport is mainly MCP for tool calls, A2A for longer conversations and REST for admin.
+The result of a booking is a deal ID with a floor price. That deal ID is placed into the SSP and the DSP, and the fast path runs unchanged: OpenRTB requests, bids and wins at millisecond speed.
+This split keeps risk low. Agents can fail or be slow without breaking delivery, and the exchange keeps its current billing and fraud checks. AAMP 2.0 (April 2026) added agentic private marketplace and programmatic guaranteed transaction types for this flow.
+used: IAB Tech Lab AAMP buyer and seller reference agents; programmatic guaranteed and PMP deals in CTV exchanges.
+avoid: When a change must apply within one auction; use a container inside the exchange (ARTF) instead.
+flow:
+  Buyer agent [svc: portfolio manager] -> Seller agent [svc: publisher side] : OpenDirect booking | The agents agree a CTV package and a CPM cap within the buyer's limits.
+  Seller agent -> Deal registry [db: deal ID + floor] : create deal | The booking becomes a deal ID with a floor price.
+  Deal registry -> SSP [svc: exchange], DSP [svc: bidder] : sync deal | Both systems receive the same deal ID through the Deals API.
+  Smart TV app [client] -> SSP : ad request | A viewer reaches an ad break; the fast path starts, with no agent in it.
+  SSP -> DSP : OpenRTB bid request | The exchange asks the bidder, and the bid must fit in tmax.
+  DSP -> SSP : bid at or above floor | The bidder answers for the deal, and the ad plays.
+ref: blog | IAB Tech Lab releases roadmap to scale agentic advertising | NewscastStudio, January 2026 | https://www.newscaststudio.com/2026/01/06/iab-tech-lab-releases-roadmap-to-scale-agentic-advertising
+
+@@ adstxt
+== Crawl once, check by lookup table at bid time
+kind: precompute, batching
+when: A DSP must check authorised sellers on hundreds of thousands of bid requests per second, and cannot fetch files for each request.
+how: A batch job crawls ads.txt and app-ads.txt files, and sellers.json files from each exchange. It parses each line, normalises case and spaces, and keeps the pair of seller domain and account ID with its DIRECT or RESELLER label. Spark can do this for millions of files every few hours.
+The job joins this with sellers.json and writes a snapshot keyed by (publisher or app, seller domain, account ID). The bidder loads the snapshot into memory or a fast store such as Redis.
+At request time the check is two or three hash lookups, with no network call. A stale file gives a wrong answer, so the snapshot keeps the fetch time, and a missing line is scored as a risk and not always as fraud. sellers.json has a default cache time of seven days when no cache header is given.
+used: Common in DSPs, SSPs and verification vendors; Prebid and exchange teams also run these crawlers. The IAB Tech Lab keeps the specs in its Supply-Chain-Validation repository.
+avoid: When there are only a few direct partners; a short allow list is simpler.
+flow:
+  Crawler [svc: Spark batch job] -> Publisher sites [store: app-ads.txt files] : GET /app-ads.txt | The job fetches the file from the developer domain in the app store entry.
+  Crawler -> Exchange sellers.json [store: per SSP] : GET /sellers.json | The job also fetches each exchange's seller list.
+  Crawler -> Snapshot store [lake: Delta table] : parsed lines | Lines are parsed and joined into one table with a fetch time.
+  Snapshot store -> Bidder cache [cache: in memory] : new snapshot | The bidder loads the table; no file is fetched per request.
+  CTV bid request [client] -> Bidder cache : app bundle + seller + sid | Each request needs only two or three hash lookups.
+  Bidder cache -> Bidder [svc: DSP] : authorised or not | The result becomes a score input, not always a hard block.
+ref: spec | ads.txt and app-ads.txt specifications | IAB Tech Lab | |
+
+== Every hop appends a node to the supply chain
+kind: trace-context, pipes-filters
+when: A buyer wants to see every company that handled one impression, in order, and apply a policy on length and unknown hops.
+how: The first SSP that gets the request writes node one in source.schain: its domain (asi), the publisher's account in its system (sid) and hp=1 when it is in the payment flow. A second exchange appends node two, and so on. The DSP receives all nodes in order, with a complete flag and a version.
+Each company must only append its own node. A company that removes earlier nodes breaks the evidence. SupplyChain 1.1 was published with OpenRTB 2.6-202611 on 18 November 2026. It also lists parties that take technical custody of a request without payment, such as Prebid, SSAI servers, SDKs and wrappers, with hp=0.
+The buyer then checks the chain. The first node must match a line in the publisher's file. Each later node must be in that exchange's sellers.json. The buyer also sets limits, for example at most three payment hops.
+used: Every OpenRTB exchange that supports schain; the IAB Tech Lab's December 2026 guidance asks DSPs to reconcile schain before they bid on CTV.
+avoid: As the only fraud control. The records are not signed, and an exchange can write false nodes.
+flow:
+  Streaming app [client: CTV app] -> SSP A [svc: first exchange] : ad request | A smart TV app asks the first exchange for an ad.
+  SSP A -> SSP B [svc: reseller exchange] : request + schain node 1 | SSP A writes asi=ssp-a, the publisher's sid and hp=1.
+  SSP B -> DSP [svc: bidder] : request + nodes 1, 2 | SSP B appends node 2 and keeps node 1 unchanged.
+  DSP -> SSP B sellers.json [store] : look up sid | The DSP checks that each sid is listed and that its seller_type fits its place in the chain.
+  DSP -x> SSP B : no bid, node missing | One node is not in sellers.json, so the DSP drops the request before bidding.
+  * DSP: policy: max 3 payment hops | The buyer's own limit on hops and resellers is applied as the last step.
+ref: spec | SupplyChain Object | IAB Tech Lab | |
+
+== Layered pre-bid filter in the DSP
+kind: pipes-filters, rtb
+when: A DSP needs to remove spoofed and unauthorised supply in a few milliseconds, before it spends money on bid logic.
+how: The bidder runs cheap checks in a fixed order, and each stage can drop or label the request. Stage one is the app-ads.txt lookup. Stage two is sellers.json and schain consistency. Stage three adds a fraud score from behaviour models.
+The result is rarely yes or no. A missing line may mean fraud, or only a stale file. So the stage writes a label such as authorised, unknown or conflicting, and the bid logic uses it with price and the buyer's risk limit.
+The IAB Tech Lab reported two CTV schemes on 23 November 2026. In its Mayfly data, 77% of impressions with supply chain information were sold by a seller missing from the app's app-ads.txt. This shows why the cheap check removes much waste before any model is needed.
+used: DSP and verification vendor pipelines; the IAB Tech Lab post of December 2026 asks DSPs to treat the check as a condition for CTV buying.
+avoid: When the supply is fully direct and under contract; a signed deal list is enough.
+flow:
+  Bid request [client: from exchange] -> Authorisation stage [svc: app-ads.txt lookup] : bundle + seller + sid | The first stage checks if the seller is on the app's list.
+  Authorisation stage -> Chain stage [svc: sellers.json + schain] : label: authorised | The second stage checks each node and the hop count.
+  Chain stage -x> Bid request : drop: unlisted seller | A seller missing from the app's list is dropped, without any model cost.
+  Chain stage -> Fraud score stage [model: behaviour model] : labels + device features | The remaining requests get a score from device and app behaviour.
+  Fraud score stage -> Bid logic [svc: pricing] : score + labels | Bid logic uses the score with price and the buyer's risk limit.
+  Bid logic -> Bid response [client] : bid or no bid | Only requests that passed all stages get a bid.
+ref: spec | Supply-Chain-Validation (ads.txt 1.1, app-ads.txt, sellers.json) | IAB Tech Lab | https://github.com/InteractiveAdvertisingBureau/Supply-Chain-Validation
+
+@@ agenticads
+== Mandate enforced outside the model
+kind: least-privilege, agent-loop
+when: An agent can commit real money, so its limits must hold even if the model is confused or a seller text tries to give it instructions.
+how: A person turns the brief into a mandate: total budget, maximum CPM, allowed sellers, brand-safety lists and the amount the agent may commit alone. The mandate lives in code and a database, not in the model prompt.
+The agent loop plans and proposes a typed call, such as create a buy. A policy layer checks the call against the mandate before it runs. A call inside the limits goes through. A call above the approval limit stops and asks a person.
+Seller text, such as a product description, is untrusted input to the model, so it can carry instructions. The policy layer does not read it as a command. Every call and every decision goes to an append-only log, with the inputs the model saw, so finance can reconstruct why money was spent.
+used: AdCP governance checks; agency pilots of buyer agents. Public production detail is limited in 2026, so treat this as an emerging practice.
+avoid: Low-value work where an error costs little; a plain script with fixed rules is simpler.
+flow:
+  Planner [user: media planner] -> Mandate store [db: limits] : set limits | A person writes the mandate once; the model cannot edit it.
+  Buyer agent [svc: LLM loop] -> Policy layer [svc: code check] : create_buy, 30k, CPM 24 | The agent proposes a typed call, not a free action.
+  Policy layer -> Mandate store : read limits | The layer loads the budget and caps.
+  Policy layer -x> Buyer agent : denied, CPM cap 22 | The price is above the cap, so the call is refused.
+  Policy layer -> Planner : approval request | A call above the agent's own limit waits for a person.
+  Policy layer -> Seller agent [svc: seller] : approved call | Only an approved call reaches the seller.
+  Policy layer -> Decision log [log: append-only] : call + model inputs | Every decision is stored for audit.
+ref: blog | Building effective agents | Anthropic, 2024 | https://www.anthropic.com/research/building-effective-agents
+
+== Inventory hold with expiry on the seller side
+kind: lease, idempotent-consumer
+when: A seller agent makes firm offers to many buyers at once and must not sell the same impression twice.
+how: The seller keeps a count of inventory still free for each product, such as CTV sports prime time. When it makes a firm offer, it places a hold for the offered volume and sets an expiry time. The hold reduces what the next buyer can see.
+If the buyer accepts before expiry, the hold becomes a booking. If not, a timer releases the volume. This is a lease: a claim that ends by itself, so a silent buyer cannot block the stock.
+Acceptance carries an idempotency key, so a retry does not take a second hold. Guaranteed deals add a duty: if delivery falls short, the seller owes a make-good. So the seller should hold less than the forecast, not more.
+used: AdCP proposals with an inventory hold and expires_at time; programmatic guaranteed sellers use similar holds in their ad servers.
+avoid: Open-auction inventory with no promise of volume; no hold is needed there.
+flow:
+  Buyer agent [svc] -> Seller agent [svc: holds stock] : request offer, 2M imps | A buyer asks for a firm offer on a CTV package.
+  Seller agent -> Inventory ledger [db: free 5M] : hold 2M, expires in 24h | The seller reserves volume; free stock drops to 3M for others.
+  * Inventory ledger: free 3M, held 2M | A second buyer now sees only 3M available.
+  Seller agent -> Buyer agent : firm offer + expiry | The offer states its price and its end time.
+  Buyer agent -> Seller agent : accept, idempotency key | The buyer accepts in time, and a retry would not take a second hold.
+  Seller agent -> Inventory ledger : convert hold to booking | The hold becomes a booking. If the buyer had stayed silent, a timer would free the volume.
+ref: docs | Patterns of Distributed Systems: Lease | Unmesh Joshi, martinfowler.com | https://martinfowler.com/articles/patterns-of-distributed-systems/lease.html
+
+== Daily delivery feedback within the mandate
+kind: feedback-loop, control-loop
+when: A campaign runs for weeks, and budget should move toward packages that deliver results, with every change explainable.
+how: Each day the buyer agent reads delivery for every package: spend, impressions, pacing, viewability, completion rate and cost per result. It compares them with the plan and with other packages.
+A simple rule is easy to test: move 10 percent of the budget each week from the worst package to the best. A model can propose better moves, but a person should be able to read why. Each proposed change passes the same mandate check as the first booking, so small steps cannot widen the limits.
+Changes are sent as typed calls, such as pause a package or change its budget, with a revision number so two agents cannot overwrite each other. The loop never ends by itself: the next day, the agent reads the result of its last change.
+used: Daily pacing and optimisation in DSPs; AdCP get_media_buy_delivery and control_media_buy tasks for the same loop between agents.
+avoid: Campaigns shorter than a few days, where there is not enough data to learn; set the plan by hand.
+flow:
+  Seller agent [svc: ad server reports] -> Buyer agent [svc: optimiser] : delivery report | Each day the seller reports spend, impressions and completion rate per package.
+  Buyer agent -> Plan store [db: flight plan] : compare with plan | The agent compares actual pacing with the plan.
+  Buyer agent -> Policy layer [svc: mandate check] : move 10% from B to A | The proposed change is checked against the mandate.
+  Policy layer -> Seller agent : control_media_buy rev 7 | An approved change is sent with a revision number.
+  Policy layer -x> Buyer agent : denied, over cap | A change above the cap is refused and logged.
+  * Seller agent: package A budget +10% | The seller applies the change; tomorrow's report shows its effect.
+ref: book | Designing Machine Learning Systems | Chip Huyen, 2022 |
+
+@@ ctvmeasure
+== Panel-calibrated census measurement
+kind: none
+when: You have large but biased viewing data from smart TVs, and a small but trusted panel with person-level truth.
+how: Census data, such as ACR events from smart TVs and set-top box tuning, covers millions of TVs. It is not a random sample. It covers only brands whose makers license data, and it skews by region and income.
+The panel is small, perhaps tens of thousands of homes, but each home has a weight and person-level data: age, gender and who was in the room. The hybrid method uses the panel as the truth for who watches, and the census for the detail of small shows and small cities.
+The panel sets weights so that census homes match the population by region, size and demographic cells. Co-viewing factors then turn TV impressions into person impressions. The cost is that errors in panel weights spread to every number, so the audit by the Media Rating Council matters. Nielsen's Big Data + Panel method received MRC accreditation in January 2025.
+used: Nielsen Big Data + Panel; Comscore, iSpot and VideoAmp, certified by the JIC as national currencies for 2026 through 2028 (MediaPost, 22 Sep 2026).
+avoid: When there is no panel to calibrate against; label the numbers as raw counts, not a currency.
+flow:
+  Smart TVs [client: ACR opt-in] -> Census store [lake: events] : ACR events | Millions of TVs report what ad or show was on, second by second.
+  Set-top boxes [client] -> Census store : tuning data | Box data adds homes that smart TVs do not cover.
+  Panel homes [client: meters] -> Panel store [db: weighted homes] : who was in the room | A small panel gives person data and a weight per home.
+  Census store -> Calibration job [svc: weighting] : raw homes by cell | The job counts census homes by region, size and demographic cell.
+  Panel store -> Calibration job : population targets | The panel gives the truth that the census weights must match.
+  Calibration job -> Currency tables [store: reach] : weighted audience | Buyers and sellers trade on these calibrated numbers.
+ref: docs | Media Rating Council accreditation and standards | Media Rating Council | |
+
+== Mergeable sketches for deduplicated reach
+kind: pre-aggregation, identity-graph
+when: Reach must be counted by unique household across millions of day, campaign and segment combinations, and a household must count once.
+how: Each exposure is first tied to a household ID by an identity graph, so one home with three TVs and a phone is one key. Each day and each campaign cell gets a HyperLogLog sketch of household IDs. The sketch is a few kilobytes and gives an error of around one to two percent.
+Sketches merge by union. To get reach for a week or for two campaigns together, the job merges daily sketches, and a household seen on two days is not counted twice. A sum of daily unique counts would double count it.
+Counts for a plain sum would be wrong, so reach is always stored as a sketch and not as a number. In Databricks and Spark, HLL functions create and merge sketches inside SQL, and the result sits in a gold table.
+used: Common in large ad platforms and measurement vendors; Apache DataSketches and Spark or Databricks HLL functions are typical tools.
+avoid: When exact counts are needed for billing of small cells; count exactly there. Sketch error matters for small numbers.
+flow:
+  Exposure log [lake: ad plays] -> Household join [svc: Spark job] : device + IP | Each exposure gets a household ID from the identity graph.
+  Identity graph [db: device to home] -> Household join : household_id | One home with five devices becomes one key.
+  Household join -> Daily sketches [lake: HLL] : sketch per cell | The job builds a small sketch per day and campaign.
+  Daily sketches -> Reach query [svc: SQL] : merge by union | A week or a mix of campaigns is a union of sketches.
+  Reach query -> Dashboard [client] : 4.2M households, 1% error | The buyer sees deduplicated reach; adding daily counts would have counted homes twice.
+  * Daily sketches: kept 13 months | Sketches are cheap to keep, so any period can be asked later.
+ref: paper | HyperLogLog: the analysis of a near-optimal cardinality estimation algorithm | Flajolet et al., 2007 |
+
+== Ghost-ad lift test in the live auction
+kind: shadow-ab
+when: A seller or platform controls the ad server and needs a clean measure of what an ad caused, not only who saw it.
+how: Members are assigned to treatment or control by a hash of campaign ID and member ID, so the same person is not in the control group of every campaign. Both groups enter the live auction. In treatment, the ad shows. In control, the system logs a ghost impression at the same point, where the ad would have shown, and shows something else.
+Only members who would have seen the ad are compared. The post by Netflix engineers on 7 December 2026 says that if only 20 percent of treated members see the ad, comparing all eligible members understates the effect by 5 times. Logging ghost impressions fixes this.
+Daily checks look for sample ratio mismatch, which signals a bug in assignment. The post says a definitive result needs two or more weeks. Heavy engineering is the price.
+used: Netflix ad plan lift measurement (engineering post, 7 Dec 2026); geo and holdout tests are the common cheaper choice when the auction is not under your control.
+avoid: When you do not control the ad server; use a simple holdout or a geo test.
+flow:
+  Ad request [client: member on CTV] -> Assignment service [svc: hash campaign + member] : member id | A hash puts the member in treatment or control, the same way every time.
+  Assignment service -> Ad auction [svc: live auction] : group label | The auction receives the label with the request.
+  Ad auction -> Member [client] : ad shown (treatment) | Treatment members see the ad.
+  Ad auction -> Ghost log [log: would-have-shown] : ghost impression (control) | Control members get a ghost record at the same point, and see a different ad.
+  Ghost log -> Lift job [svc: daily Spark] : exposed vs ghost-exposed | The job compares outcomes only for members who were truly reached.
+  Lift job -x> Assignment service : sample ratio mismatch | A daily check finds uneven groups and stops the test for a bug review.
+ref: blog | To Catch an Uplift: Measuring the Impact of Ads on Netflix | Netflix Technology Blog, 7 Dec 2026 | https://netflixtechblog.com/to-catch-an-uplift-measuring-the-impact-of-ads-on-netflix-b5f3e838b56d
+
+@@ adfraud
+== Layers from cheap lists to costly models
+kind: pipes-filters, rtb
+when: Fraud filtering must run at full bid-request rate and still catch clever bots, so the costly checks should see only what is left.
+how: Layer one is lists and rules, for GIVT: data-centre and proxy IP ranges, declared bots, non-browser user agents, 1x1 placements and impossible screen sizes. These are hash lookups and run at full rate, with lists updated daily.
+Layer two checks supply chain: app-ads.txt, sellers.json and schain. Layer three checks signatures or device attestation. Layer four is a behaviour model for SIVT, using features such as requests per hour, ad requests to content starts, and apps per device. Layer five is post-bid measurement by an MRC-accredited vendor, which removes invalid impressions from the report.
+Each layer removes what it can, so the next one pays less. The cost is false positives. A strict rule blocks real homes, so each layer should write a label and a score, and the final step should decide.
+used: DSP and SSP pre-bid filters; verification vendors such as HUMAN, Pixalate, DoubleVerify and IAS; MRC IVT standards separate GIVT and SIVT.
+avoid: Single-layer thinking. Lists alone miss sophisticated schemes, and models alone cost too much on all traffic.
+flow:
+  Bid request [client: CTV] -> List filter [svc: GIVT rules] : IP, UA, format | Hash lookups drop data-centre IPs, bots and impossible formats.
+  List filter -> Supply check [svc: app-ads.txt + schain] : survivors | Sellers not on the app's list are dropped.
+  Supply check -> Behaviour model [model: SIVT score] : device features | The model scores each device and app on request and ad patterns.
+  Behaviour model -> Bidder [svc: DSP] : score + labels | The bidder uses the score with price.
+  Bidder -> Verification vendor [svc: post-bid] : impression logs | After the ad plays, an accredited vendor checks it again.
+  Verification vendor ~> List filter : block list | High-IVT apps and seats feed back into layer one as block lists.
+ref: spec | MRC Invalid Traffic Detection and Filtration Standards Addendum | Media Rating Council, 2020 | |
+
+== Behaviour features and batch scoring for SIVT
+kind: feedback-loop, feature-store
+when: Fraud is built to look normal per request, so you must judge each device, app or seat by its pattern over days.
+how: A streaming or batch job computes features per entity: requests per hour, ratio of ad requests to content starts, completion rate, time-of-day curve, share of nights with activity, IP changes per device and device model mix. A real home watches 3 to 4 hours a day with quiet nights and many apps. A farm has flat curves and the same model repeated thousands of times.
+The same feature table trains the model and serves daily scores, so training and serving agree. An unsupervised model finds entities that differ from normal. Labels from verification vendors and past takedowns help a supervised model.
+Scores go into a lookup table for the bidder, and high-risk entities go to a review list. The attacker will change behaviour, so models must be retrained often and checked on a sample of audited traffic.
+used: Vendor detection of schemes such as BADBOX 3.0, which HUMAN reported at a peak of about 40 billion bid requests a day, and Mayfly, reported by Pixalate (23 November 2026); both figures come from the vendors.
+avoid: Low-volume traffic, where there is too little history per entity; use list and supply chain checks.
+flow:
+  Event logs [lake: bid + ad events] -> Feature job [svc: daily Spark] : per device, app, IP | The job builds features such as requests per hour and night activity.
+  Feature job -> Feature table [store: offline + online] : feature rows | One table serves training and daily scoring.
+  Feature table -> Anomaly model [model: unsupervised] : feature rows | The model finds entities unlike normal households.
+  Anomaly model -> Risk scores [cache: per entity] : score per entity | Scores are loaded into a lookup for the bidder.
+  Risk scores -> Bidder [svc: DSP] : lookup per request | The bidder reads a score in microseconds and bids lower or not at all.
+  Vendor audits [svc: MRC-accredited] ~> Anomaly model : audited labels | Audit results test the model on a sample and become training labels.
+ref: book | Machine Learning Design Patterns | Lakshmanan, Robinson & Munn, 2020 |
+
+== Signed attestation from device to measurement
+kind: signed-request, chain-of-trust
+when: Lists and models can be forged, so you need proof that a real app on a real device produced the ad event.
+how: A device or SDK signs the event with a key that fraudsters do not hold. The verifier checks the signature and the certificate chain. A fake server cannot make a valid event without the key.
+For CTV, Open Measurement SDK 1.6 (late 2025) added device attestation, first for Apple and Fire TV devices. ads.cert, the IAB Tech Lab proposal to sign bid requests, follows the same idea.
+A signature proves origin and that the message was not changed. It does not prove a human watched. A hacked TV that signs honestly still produces fake views, so signatures sit beside behaviour models, not in place of them. Keys also need a way to be revoked.
+used: OM SDK device attestation for CTV; Apple and Google app attestation services in mobile apps.
+avoid: Platforms with no trusted hardware or no SDK control; use supply chain checks and models there.
+flow:
+  CTV app [client: OM SDK inside] -> Device attestation [svc: platform key] : request attestation | The SDK asks the platform to attest to the app and device.
+  Device attestation -> CTV app : signed token | The platform signs a token with a key the app cannot change.
+  CTV app -> Ad server [svc: player events] : impression event + token | The event carries the signed token.
+  Ad server -> Verifier [svc: measurement vendor] : event + token | The vendor checks the signature and the certificate chain.
+  Verifier -> Report [store: valid impressions] : valid | A valid token lets the impression be counted as verified.
+  Fake TV box [client: spoofed app] -x> Verifier : event without valid token | A forged event has no valid token and is marked invalid.
+ref: spec | Open Measurement SDK | IAB Tech Lab | |
+
+@@ mmm
+== Weekly Bayesian MMM refresh on the lakehouse
+kind: medallion, etl-elt
+when: A brand wants channel ROI across TV, CTV, search and social, using only aggregate data and no user IDs.
+how: A weekly job builds a table with one row per week, or per region and week, in the gold layer. It has spend or impressions per channel, the outcome (sales or sign-ups) and controls such as price, promotions, holidays and season. Bronze holds raw spend and sales feeds, and silver holds cleaned, aligned weeks.
+The model applies adstock (a decaying memory of past spend), a saturation curve and a regression on the result. A Bayesian fit with priors keeps effects positive and plausible. A national model with two years of weekly data has only about 104 rows, so priors and geo data matter. Open-source tools are Google Meridian, Meta Robyn and PyMC-Marketing.
+The output is a posterior for each channel: contribution, ROI and marginal ROI, as ranges. Results are stored per run, so the team can compare versions.
+used: Google Meridian (Bayesian, geo-level), Meta Robyn (ridge regression with evolutionary search) and PyMC-Marketing; consumer brands that need to value TV and CTV.
+avoid: Short histories or channels that always change together; the model cannot separate their effects. Use experiments.
+flow:
+  Spend feeds [lake: bronze] -> Clean job [svc: Spark] : raw spend by channel | Spend by channel and region arrives in raw tables.
+  Sales system [db: outcomes] -> Clean job : weekly sales | Sales are added by week and region.
+  Clean job -> Model table [lake: gold] : aligned rows + controls | The job aligns weeks and adds price, promotion and holiday controls.
+  Model table -> Bayesian fit [model: Meridian or Robyn] : weekly rows | The model fits adstock, saturation and priors.
+  Bayesian fit -> Results store [db: per run] : ROI ranges + curves | Each channel gets a range, not one number.
+  Results store -> Planner [user: marketing] : marginal ROI | The planner reads where the next dollar earns most.
+ref: paper | Bayesian Methods for Media Mix Modeling with Carryover and Shape Effects | Jin, Wang, Sun, Chan & Koehler, Google, 2017 |
+
+== Calibrate the model with a geo experiment
+kind: shadow-ab, holdout-eval
+when: The regression may give a holiday effect to TV because spend and season rise together, and you need an anchor from a randomised result.
+how: Run a geo test: spend more, or pause, a channel in some regions chosen at random, and keep other regions as control. The difference in outcome gives an incremental ROAS with a standard error, for example 1.2 with 0.3 for CTV.
+This result becomes a prior or a constraint in the MMM, so the model agrees with it. Without it, the regression finds only association. Google offers geo experiment tooling (GeoX); treat availability claims as vendor announcements.
+Check the model on a held-out period, and not only on the fit period. Repeat tests every few quarters, since channel effects change over time. The cost of a test is lost sales in the paused regions.
+used: Meridian supports calibration with experiment results; brands that run geo lift on CTV and TV before large budget shifts.
+avoid: When no region can be isolated, for example a national TV buy; use a time-based test or accept wide ranges.
+flow:
+  Test planner [user: analyst] -> Geo split [svc: random regions] : choose 20 test, 20 control | Regions are picked at random, balanced by size and past sales.
+  Geo split -> Ad platform [svc: CTV buy] : spend in test regions only | The channel runs only in test regions for 4 weeks.
+  Sales system [db] -> Lift analysis [svc: test vs control] : weekly sales by region | The analysis compares test and control regions.
+  Lift analysis -> MMM fit [model: Bayesian] : iROAS 1.2, se 0.3 | The result is used as a prior for the CTV effect.
+  MMM fit -> Holdout check [svc: later weeks] : forecast later weeks | The model forecasts weeks it did not see, to check it.
+  Holdout check -x> MMM fit : forecast error too high | If the error is large, the team changes priors or controls and fits again.
+ref: paper | Challenges and Opportunities in Media Mix Modeling | Chan & Perry, Google, 2017 |
+
+== Budget optimiser on response curves
+kind: solver-service
+when: The model is fitted and the team must decide how to split a fixed budget across channels.
+how: Each channel has a saturating response curve, so the next dollar earns less than the last. The marginal ROI is the slope of the curve at the current spend.
+A solver searches for the split that maximises total outcome under limits: total budget and minimum and maximum spend per channel. The best split has equal marginal ROI across channels, within those limits. Meridian includes a scenario planner for this kind of question.
+Because each curve is a range, the planner also reads the risk: a move that looks good on average may be uncertain. Move budget in steps, then measure again with a test.
+used: Meridian scenario planner (2025 to 2026); Robyn budget allocator; agencies that plan CTV and TV shares.
+avoid: Channels with no reliable curve, such as brand new ones; use a small test budget first.
+flow:
+  Results store [db: posterior draws] -> Optimiser [svc: solver] : curves per channel | The solver reads each channel's response curve and its uncertainty.
+  Planner [user: marketing lead] -> Optimiser : budget 10M, CTV 1M to 3M | The planner sets the total and the limits per channel.
+  Optimiser -> Plan [store: scenarios] : split, equal marginal ROI | The solver returns the split where the next dollar earns the same everywhere.
+  Plan -> Planner : expected outcome, range | The planner sees the expected gain and its range.
+  Planner -> Ad platforms [svc: buy side] : move 10% to CTV | The move is made in steps, not all at once.
+  Ad platforms ~> Results store : new weekly data | The next refit shows if the curve was right.
+ref: docs | Meridian documentation | Google | |
+
+@@ hhresolution
+== Daily device-IP graph with decayed edge weights
+kind: identity-graph, medallion
+when: A CTV dataset has TV ids and IP addresses but no household field, and you must group devices into homes.
+how: Each observation is (device, IP, time). A job groups them by day, so a TV that is on for ten hours does not outweigh one on for one hour. For each pair it keeps the days seen, the first and last day and the hours of day.
+Edge weight is a sum of daily sightings with exponential decay, so a sighting from yesterday counts more than one from five weeks ago. A device seen on an IP on 25 of the last 30 days is tied strongly to it. Devices linked to the same home IP, with weight above a threshold, join one component by union-find, and the component gets a household_id with a confidence.
+Output is a table: device to household_id plus score, in a gold layer. Spark on Databricks runs it daily over raw sightings in bronze and filtered edges in silver. Test the result against a truth set, because IP is a weak signal: the CIMM Identity Infrastructure 2.0 report (April 2026) found IP to postal address links about 13 percent accurate on average.
+used: Household graphs sold by CTV and ACR data vendors, which commonly use the TV's IP address as one home signal. Details of any one company are not public.
+avoid: As the only identity source. Combine it with logins or hashed emails when you have them.
+flow:
+  ACR events [lake: bronze] -> Daily aggregation [svc: Spark] : device, IP, time | Raw sightings are reduced to one row per device, IP and day.
+  Daily aggregation -> Edge table [lake: silver] : weight with decay | Each edge gets a weight, and old sightings count less.
+  Edge table -> Component job [svc: union-find] : edges above threshold | Devices that share a strong home IP are merged.
+  Component job -> Household map [lake: gold] : device to household_id | Each device gets a household id and a score.
+  * Household map: 3 TVs + 2 phones in 1 home | A family with five devices becomes one household.
+  Household map -> Reach job [svc: measurement] : household_id | Reach and frequency now count homes, not devices.
+ref: paper | Identity Infrastructure 2.0 | CIMM, 2026 | |
+
+== Classify IPs before linking devices
+kind: pipes-filters
+when: Some IPs, such as mobile, office and VPN addresses, join many unrelated homes, and one bad IP can merge thousands of devices.
+how: Before any link, each IP is labelled using your own data: distinct devices per day, number of ZIP codes, and how many days it appears. A home IP has a few devices, stable days and a night pattern. Carrier-grade NAT can put hundreds or thousands of homes behind one address. Office, school, hotel and café IPs, VPN and datacenter IPs, and Apple iCloud Private Relay egress addresses also give false links.
+IPs labelled shared or relay are dropped, or given very low weight. Only IPs that look like a home go on to graph building. IPv6 addresses are cut to the /64 prefix, because the low 64 bits change often.
+The cost is lost recall. A strict filter splits real homes that sit behind one shared IP, for example an apartment block. Tune the thresholds on a truth set so that false merges stay low.
+used: ACR and identity vendors; the problem comes from NAT, described in RFC 6598 and RFC 7021.
+avoid: Closed networks with no sharing; the filter adds little there.
+flow:
+  Device-IP edges [lake: all sightings] -> IP profiler [svc: per IP stats] : devices per day, ZIPs | The profiler counts distinct devices and ZIP codes for each IP.
+  IP profiler -> IP labels [db: home, shared, relay] : label per IP | An IP gets a label such as home or shared mobile.
+  IP labels -x> Device-IP edges : drop shared and relay IPs | Edges on CGNAT and office IPs are removed.
+  IP labels -> Graph builder [svc: edge weights] : home IPs only | Only home-like IPs enter the weighted graph.
+  Graph builder -> Household map [lake] : device groups | Fewer false merges give smaller and cleaner households.
+  * IP profiler: IPv6 cut to /64 | Fine IPv6 addresses are cut to the /64 prefix before counting.
+ref: spec | RFC 6598: IANA-Reserved IPv4 Prefix for Shared Address Space | IETF, 2012 | https://www.rfc-editor.org/rfc/rfc6598
+
+== Evaluate links against a truth set
+kind: holdout-eval
+when: You must know how often household links are right before you sell reach numbers built on them.
+how: Collect a truth set: devices whose real household is known, for example from logged-in accounts or a partner's panel. Hide these links from the model, run the pipeline, and compare its groups with the truth.
+Precision is the share of predicted links that are right, and recall is the share of true links found. A false merge joins two homes and inflates reach errors, so many teams weigh precision more. Report both by IP type and by ISP, since averages hide weak cases.
+Test on a later period than the one used to tune thresholds, so that the score predicts production. Re-run when a major ISP changes address policy, or when a privacy feature spreads. The cost is that truth sets are small and not typical of all homes.
+used: Validation in the CIMM and Truthset study of identity vendors; measurement teams that test household graphs against panels.
+avoid: When no truth data exists at all; run small tests with a partner before trusting the graph.
+flow:
+  Truth set [db: known households] -> Link job [svc: pipeline under test] : devices, labels hidden | The pipeline runs without seeing the true household.
+  Link job -> Predicted links [lake: device to household] : predicted groups | The job outputs its household groups.
+  Predicted links -> Evaluator [svc: scores] : pairs | The evaluator compares predicted pairs with true pairs.
+  Truth set -> Evaluator : true pairs | True pairs are the reference.
+  Evaluator -> Report [store: by IP type] : precision and recall | Scores are split by IP type and ISP, so weak cases are visible.
+  Report -> Threshold tuning [svc: later period test] : adjust cut-offs | New thresholds are tested once on a later period.
+ref: paper | Identity Infrastructure 2.0 | CIMM, 2026 | |
