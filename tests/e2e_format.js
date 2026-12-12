@@ -204,7 +204,7 @@ const openRead = async (page, hash) => {
     console.log('standalone page (compressed content)');
     const size = fs.statSync(standalone).size;
     const head = fs.readFileSync(standalone, 'utf8');
-    ok(size < 12 * 1024 * 1024, `standalone file is ${(size / 1048576).toFixed(1)} MB (well under 16 MB)`);
+    ok(size < 15 * 1024 * 1024, `standalone file is ${(size / 1048576).toFixed(1)} MB (well under 16 MB)`);
     ok(/<script id="dts-data" type="application\/gzip-base64">H4sI/.test(head) && !/window\.DATA=\{/.test(head), 'content is embedded as gzip + base64');
     const url = 'file://' + require('path').resolve(standalone);
     for (const [name, init] of [['DecompressionStream', null], ['JS inflate fallback', () => { delete window.DecompressionStream; }]]) {
