@@ -11,6 +11,7 @@ Environment: DTS_CONTENT_DB=path   write the database somewhere else (tests use 
              DTS_ANIM_DIR=path  read animated scenes from another folder instead of content/anim/
              DTS_FORMAT_FIXTURE=1 also load tests/fixtures/format_sample.txt and format_design.txt (rich-text browser test)
              DTS_DIST=path      write the standalone page somewhere else
+             DTS_PACK=gzip|lzma force how the standalone page packs its content (default: gzip, LZMA past 15 MB)
              DTS_PROBLEMMAP=path read the problem map from another file instead of content/problemmap/map.json
                                 (tests use tests/fixtures/problemmap_sample.json; a missing file just means no problem map)
 """
@@ -190,18 +191,51 @@ def compact_problemmap(m):
                    missing_families=st.get("missing_families", []), concepts=concepts)
     return compact, summary
 
+# the hosted artifact takes at most 16 MiB; switch to LZMA before the gzip page reaches this
+PACK_LIMIT = 15 * 1024 * 1024
+
+def _lzma(payload):
+    """LZMA-alone stream with the real uncompressed size in its header (web/lzma.js needs it to size the output)."""
+    import hashlib, lzma, struct
+    # LZMA at this level takes about 15 s for 30 MB, so keep the last result keyed by the content's hash
+    cache = os.path.join(ROOT, "data", "payload.lzma.cache")
+    key = hashlib.sha256(payload).digest()
+    try:
+        with open(cache, "rb") as f:
+            if f.read(32) == key: return f.read()
+    except OSError: pass
+    c = lzma.compress(payload, format=lzma.FORMAT_ALONE,
+                      filters=[{"id": lzma.FILTER_LZMA1, "preset": 9 | lzma.PRESET_EXTREME, "dict_size": 1 << 26}])
+    c = c[:5] + struct.pack("<Q", len(payload)) + c[13:]
+    try:
+        os.makedirs(os.path.dirname(cache), exist_ok=True)
+        with open(cache, "wb") as f: f.write(key + c)
+    except OSError: pass
+    return c
+
 def standalone(data, out):
     """Inline web/ (css + js, the Temml maths library) and the full data into one HTML file.
-    The data is embedded compressed: gzip, then base64, in a <script type="application/gzip-base64"> element that
-    web/inflate.js decodes in the browser (DecompressionStream, or its own small inflate on older browsers).
-    Returns (size of the page, size of the JSON before compression)."""
+    The data is embedded compressed, then base64, in a <script id="dts-data"> element:
+      gzip  (type application/gzip-base64): the browser decodes it natively (web/inflate.js), fast.
+      LZMA  (type application/lzma-base64): about 28% smaller, decoded by web/lzma.js, about 0.9 s slower to start
+            on a laptop and about 3.7 s slower on a 4x slower CPU (measured December 2026).
+    The build uses gzip while the page stays under PACK_LIMIT and switches to LZMA when gzip would go past it.
+    DTS_PACK=gzip or DTS_PACK=lzma forces one. Returns (size of the page, size of the JSON before compression, packing)."""
     import base64, gzip
     web = os.path.join(ROOT, "web")
     read = lambda *p: open(os.path.join(web, *p), encoding="utf-8").read()
     html = read("index.html")
     payload = json.dumps({k: v for k, v in data.items() if k != "problemmap_full"}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    b64 = base64.b64encode(gzip.compress(payload, 9, mtime=0)).decode("ascii")
-    data_tag = '<script id="dts-data" type="application/gzip-base64">' + b64 + "</script>\n" + _script(read("inflate.js"))
+    force = os.environ.get("DTS_PACK", "").lower()
+    assert force in ("", "gzip", "lzma"), "DTS_PACK must be gzip or lzma"
+    # the page's own code and styles are about 0.9 MB; base64 adds 4/3
+    gz = gzip.compress(payload, 9, mtime=0)
+    pack = force or ("lzma" if len(gz) * 4 / 3 + 1024 * 1024 > PACK_LIMIT else "gzip")
+    if pack == "gzip":
+        data_tag = '<script id="dts-data" type="application/gzip-base64">' + base64.b64encode(gz).decode("ascii") + "</script>\n" + _script(read("inflate.js"))
+    else:
+        data_tag = ('<script id="dts-data" type="application/lzma-base64">' + base64.b64encode(_lzma(payload)).decode("ascii") + "</script>\n"
+                    + _script(read("lzma.js")) + "\n" + _script(read("inflate.js")))
     html = html.replace('<link rel="stylesheet" href="app.css">', "<style>\n" + read("app.css") + "\n</style>")
     for name, body in (("vendor/temml.min.js", "/* Temml 0.13.5 (MIT License, https://temml.org), LaTeX to MathML */\n" + read("vendor", "temml.min.js")),
                        ("rich.js", read("rich.js")), ("scene.js", read("scene.js")), ("langharness.js", read("langharness.js")), ("algo.js", read("algo.js")), ("pm.js", read("pm.js"))):
@@ -218,7 +252,7 @@ def standalone(data, out):
     shell = re.sub(r"(?is)<!doctype html>\s*|</?html[^>]*>\s*|</?head>\s*|</?body>\s*", "", html)
     shell = re.sub(r'<meta charset="utf-8">\s*', "", shell)
     open(os.path.join(os.path.dirname(out), "artifact.html"), "w", encoding="utf-8").write(shell)
-    return len(html.encode("utf-8")), len(payload)
+    return len(html.encode("utf-8")), len(payload), pack
 
 PRACTICE_KEYS = ("id", "title", "pattern", "difficulty", "statement", "fn", "params", "tests", "starter", "solution")
 FIXTURE = os.path.join(ROOT, "tests", "fixtures", "problems_sample.json")
@@ -411,8 +445,8 @@ def main():
     print(f"wrote {os.path.relpath(db, ROOT)} ({os.path.getsize(db)//1024} KB)")
     if "--no-html" not in args:
         out = os.environ.get("DTS_DIST") or os.path.join(ROOT, "dist", "down-the-stack.html")
-        size, raw = standalone(data, out)
-        print(f"wrote {os.path.relpath(out, ROOT)} ({size//1024} KB; content {raw//1024} KB before gzip + base64)")
+        size, raw, pack = standalone(data, out)
+        print(f"wrote {os.path.relpath(out, ROOT)} ({size//1024} KB; content {raw//1024} KB before {pack} + base64)")
     print(f"done in {time.time()-t0:.1f}s")
 
 if __name__ == "__main__":

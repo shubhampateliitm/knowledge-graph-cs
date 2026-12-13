@@ -93,10 +93,15 @@ async function decodeData(b64){
   }
   return JSON.parse(new TextDecoder("utf-8").decode(gunzip(bytes)));
 }
-root.DTSInflate = {inflate, gunzip, decodeData};
+root.DTSInflate = {inflate, gunzip, decodeData, b64bytes};
 if(typeof document !== "undefined"){
   const el = document.getElementById("dts-data");
-  if(el && !root.DATA){ root.DTS_DATA = decodeData(el.textContent.trim()); root.DTS_DATA.then(()=>{ el.textContent = ""; }, ()=>{}); }
+  if(el && !root.DATA){
+    const lz = el.type === "application/lzma-base64";
+    // a microtask delay lets the page paint its loading state before the (synchronous) LZMA decode starts
+    root.DTS_DATA = lz ? Promise.resolve().then(()=>JSON.parse(new TextDecoder("utf-8").decode(root.DTSLzma.lzmaDecode(b64bytes(el.textContent.trim()))))) : decodeData(el.textContent.trim());
+    root.DTS_DATA.then(()=>{ el.textContent = ""; }, ()=>{});
+  }
 }
 if(typeof module !== "undefined" && module.exports) module.exports = root.DTSInflate;
 })(typeof window !== "undefined" ? window : globalThis);

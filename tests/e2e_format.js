@@ -205,9 +205,17 @@ const openRead = async (page, hash) => {
     const size = fs.statSync(standalone).size;
     const head = fs.readFileSync(standalone, 'utf8');
     ok(size < 15 * 1024 * 1024, `standalone file is ${(size / 1048576).toFixed(1)} MB (well under 16 MB)`);
-    ok(/<script id="dts-data" type="application\/gzip-base64">H4sI/.test(head) && !/window\.DATA=\{/.test(head), 'content is embedded as gzip + base64');
+    const lz = /<script id="dts-data" type="application\/lzma-base64">XQ/.test(head), gz = /<script id="dts-data" type="application\/gzip-base64">H4sI/.test(head);
+    ok((lz || gz) && !/window\.DATA=\{/.test(head), `content is embedded as ${lz ? 'LZMA' : 'gzip'} + base64`);
+    if (lz) {
+      // the decoder must match the build: decode the embedded data in Node and parse it
+      const m = head.match(/<script id="dts-data" type="application\/lzma-base64">([^<]*)<\/script>/);
+      const t0 = Date.now(), json = Buffer.from(require('../web/lzma.js').lzmaDecode(new Uint8Array(Buffer.from(m[1], 'base64')))).toString('utf8');
+      const d = JSON.parse(json);
+      ok(d.nodes.length > 500, `LZMA decode in Node: ${d.nodes.length} concepts, ${(json.length / 1048576).toFixed(1)} MB in ${Date.now() - t0} ms`);
+    }
     const url = 'file://' + require('path').resolve(standalone);
-    for (const [name, init] of [['DecompressionStream', null], ['JS inflate fallback', () => { delete window.DecompressionStream; }]]) {
+    for (const [name, init] of [[lz ? 'LZMA decoder' : 'DecompressionStream', null], [lz ? 'no DecompressionStream' : 'JS inflate fallback', () => { delete window.DecompressionStream; }]]) {
       const { ctx, page } = await openPage(browser, url + '#read/infotheory', { init });
       await page.waitForSelector('#reader:not([hidden]) .rd-sec', { timeout: 30000 });
       const r = await page.evaluate(() => ({ nodes: window.__dts && window.__dts.DATA.nodes.length, math: !!document.querySelector('#rs-how .dmath math'), code: !!document.querySelector('.codeblock .sx-k'), mode: document.getElementById('mode').textContent, ds: typeof window.DecompressionStream }));

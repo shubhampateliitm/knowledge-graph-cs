@@ -3,7 +3,8 @@
    Standalone mode: window.DATA is embedded by tools/build.py; progress is kept in this browser only. */
 (async function(){
 "use strict";
-// standalone page: tools/build.py embeds the content gzip-compressed; web/inflate.js decodes it into a promise
+// standalone page: tools/build.py embeds the content compressed (gzip, or LZMA when gzip is too big); web/inflate.js
+// (with web/lzma.js) decodes it into a promise
 if(!window.DATA && window.DTS_DATA){
   try{ window.DATA = await window.DTS_DATA; }
   catch(e){ document.body.innerHTML = `<div style="padding:40px;font-family:system-ui">Could not unpack the content of this page: ${String(e && e.message || e)}. Try a current version of Chrome, Edge, Firefox or Safari.</div>`; return; }
