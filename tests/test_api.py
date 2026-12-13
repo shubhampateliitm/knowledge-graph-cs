@@ -100,7 +100,7 @@ class API(unittest.TestCase):
         sys.path.insert(0, os.path.join(ROOT, "tools")); sys.path.insert(0, os.path.join(ROOT, "server"))
         import kg, server
         self.assertEqual(tuple(kg.SECTIONS), tuple(server.SECTIONS))
-        self.assertEqual(tuple(kg.DESIGN_SECTIONS), tuple(server.DESIGN_SECTIONS))
+        self.assertEqual(tuple("arch" if s == "flow" else s for s in kg.DESIGN_SECTIONS), tuple(server.DESIGN_SECTIONS))  # the server serves the compiled flow as "arch"
         # every new section that exists in the content comes back from the API, in reading order
         data = kg.load()
         for sec in ("tradeoffs", "interview", "animation"):
@@ -124,7 +124,7 @@ class API(unittest.TestCase):
         s, full = self.get("/api/design/url-shortener"); self.assertEqual(s, 200)
         for sec in ("summary", "requirements", "estimates", "api", "datamodel", "design", "diagram", "animation", "deepdive", "tradeoffs", "failures", "evolution", "followups"):
             self.assertTrue(full["rd"].get(sec), sec)
-        self.assertEqual(list(full["rd"]), [k for k in ("summary", "requirements", "estimates", "api", "datamodel", "design", "diagram", "animation", "deepdive", "tradeoffs", "failures", "evolution", "followups") if k in full["rd"]])
+        self.assertEqual(list(full["rd"]), [k for k in ("summary", "requirements", "estimates", "api", "datamodel", "design", "diagram", "animation", "arch", "deepdive", "tradeoffs", "failures", "evolution", "followups") if k in full["rd"]])
         self.assertTrue(full["rd"]["animation"][0].startswith("== "))
         self.assertTrue(all(" || " in q for q in full["rd"]["followups"]))
         self.assertTrue(full["refs"])
@@ -199,13 +199,13 @@ class API(unittest.TestCase):
         kafka = [x for x in g["patterns"] if x["concept"] == "kafka"]
         self.assertEqual([x["i"] for x in kafka], list(range(len(kafka)))); self.assertGreaterEqual(len(kafka), 3)
         for x in g["patterns"]:                                                                     # summaries only: no text body, no scene
-            self.assertIn(x["concept"], ids); self.assertNotIn("scene", x); self.assertNotIn("how", x)
+            self.assertIn(x["concept"], ids); self.assertNotIn("arch", x); self.assertNotIn("scene", x); self.assertNotIn("how", x)
             for k in x["kinds"]: self.assertIn(k, cat)
         s, r = self.get("/api/read/kafka"); self.assertEqual(s, 200)
         self.assertEqual([x["title"] for x in r["patterns"]], [x["title"] for x in kafka])
         p0 = r["patterns"][0]
-        self.assertTrue(p0["when"] and p0["how"] and p0["scene"]["steps"] and p0["scene"]["actors"])
-        self.assertEqual(len(p0["scene"]["steps"]), kafka[0]["n"])
+        self.assertTrue(p0["when"] and p0["how"] and p0["arch"]["steps"] and p0["arch"]["nodes"] and p0["arch"]["bands"])
+        self.assertEqual(len(p0["arch"]["steps"]), kafka[0]["n"])
         self.assertEqual(self.get("/api/patterns?concept=kafka")[1], r["patterns"])
         s, allp = self.get("/api/patterns"); self.assertEqual(s, 200)
         self.assertEqual([(x["concept"], x["title"]) for x in allp], [(x["concept"], x["title"]) for x in g["patterns"]])

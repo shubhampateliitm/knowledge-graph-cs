@@ -1,0 +1,171 @@
+@@ kv-store
+flow:
+  Client [client: app] -> Coordinator [svc: any node] : put K, clock {} | The client sends a put to any node. This node is the coordinator, so no leader is needed.
+  Coordinator -> Replica A [db: zone 1], Replica B [db: zone 2], Replica C [db: zone 3] : K=v, clock {A:1} | The coordinator makes version {A:1} and sends it to all N=3 replicas in parallel, one per zone.
+  Replica B -> Coordinator : ack | Replica B answers first. With W=2, two copies exist, so the write is safe to acknowledge.
+  Coordinator -> Client : ok | The client gets success after 2 of 3 copies are written. The write time is the second-fastest replica.
+  * Replica C: K=v {A:1} | The slow third copy arrives a moment later, and all three replicas agree.
+  Coordinator -x> Replica C : K=v (node down) | Later, C is down. Gossip marks it down after a few seconds, and writes to it fail.
+  Coordinator ~> Hint node [db: next node on ring] : hint for C | A sloppy quorum writes to the next healthy node on the ring. It keeps the item with a note for C.
+  Hint node ~> Replica C : replay hint | When C returns, the hint is sent back and deleted. Merkle-tree repair then closes any remaining gap.
+
+@@ distributed-cache
+flow:
+  App server [client: app + cache library] -> Cache n7 [cache: owns user:42] : get user:42 | The client hashes the key on the ring. The ring says node n7 owns it.
+  Cache n7 -> App server : MISS, lease L9 | The key is not there. n7 gives lease L9 to this caller only.
+  App server 2 [client: second caller] -> Cache n7 : get user:42 | A second app asks for the same key while the first one is still loading it.
+  Cache n7 -> App server 2 : WAIT | The second app is told to wait, so there is no extra database read.
+  App server -> Database [db: SQL primary + replicas] : SELECT user:42 | The first app reads the row from the database. The cache never reads the database itself.
+  App server -> Cache n7 : set user:42, L9, ttl | The app stores the value with its lease token. The lease closes.
+  App server 2 -> Cache n7 : get user:42 (retry) | The second app retries and hits the cache. The database was read once in total.
+  Database ~> Cache n7 : delete user:42 | Invalidations come from the database commit log, so a missed delete in the app cannot leave a stale key.
+  App server -x> Cache n7 : timeout | If n7 dies, clients see errors within 20 to 50 ms. A circuit breaker marks the node down.
+  App server -> Gutter pool [cache: short TTL] : get user:42 | The keys of the dead node go to a small gutter pool with a short TTL, so the database is protected.
+
+@@ unique-id
+flow:
+  Client [client: app code] -> Generator [worker: worker 17] : nextId() | The caller asks the local generator for an id. The generator has leased worker id 17.
+  * Generator: ts 1000, seq 0 | It is a new millisecond, so the sequence starts at 0. id = (1000<<22) | (17<<12) | 0.
+  Generator -> Client : id 4194373632 | The id has 64 bits: 41 bits of time, 10 bits of worker and 12 bits of sequence.
+  Client -> Database [db: rows sorted by id] : INSERT id 4194373632 | New ids grow with time, so rows are appended on the right side of the B-tree.
+  Client -> Generator : nextId() (1 ms later) | At 1001 ms the time has moved on, so the sequence resets to 0.
+  Generator ~> etcd [db: leases 30 s] : renew worker/17 | The lease is renewed every 10 s. Two live processes never hold the same worker id, so ids stay unique.
+  NTP [ext: time sync] ~> Generator : clock steps to 998 ms | An NTP step moves the clock 3 ms behind last_ts 1001. The generator waits 3 ms and never reuses 1001.
+  Generator -x> Client : error, clock 5 s behind | A jump of 5 s is too big to wait for. The generator refuses, raises an alarm and issues no ids.
+
+@@ message-queue
+flow:
+  Producer [client: producer] -> Broker 1 [svc: leader of T-0] : m1 m2 m3, acks=all | The producer sends a batch to the leader of partition T-0. The leader appends it, and the high watermark is still 0.
+  Broker 1 -> Broker 2 [svc: follower], Broker 3 [svc: follower] : fetch response m1-m3 | Followers fetch from the leader like consumers and append the batch. Both are in the ISR.
+  * Broker 1: high watermark 3 | All ISR members now hold offsets 0 to 2, so the high watermark moves to 3.
+  Broker 1 -> Producer : ack 0..2 | With acks=all, the leader answers only now. A committed message can not be lost in a failover.
+  Broker 1 -> Consumer [client: group A consumer] : m1 m2 m3 | Consumers read only below the high watermark, so they never see a message that could be lost.
+  Broker 1 ~> Object store [store: closed segments] : upload old segments | Tiered storage moves closed segments to an object store. Retention can be months without more brokers.
+  Broker 1 -x> Controller [svc: KRaft quorum] : heartbeat missed | The leader dies. The controller notices missed heartbeats after a few seconds.
+  Controller -> Broker 2 : leader, epoch 2 | The controller picks a new leader from the ISR. No committed message is lost.
+  Producer -> Broker 2 : retry m1 m2 m3 | The producer refreshes metadata and retries to the new leader. The pause is a few seconds.
+
+@@ object-store
+flow:
+  Client [client: SDK] -> Load balancer [lb: DNS or anycast] : PUT photos/cat.jpg | A client sends a 4 MB PUT with a signed HTTP request.
+  Load balancer -> Front end [svc: stateless] : PUT 4 MB | A stateless front end checks the signature and policy, then streams the body.
+  Front end -> Storage nodes [store: 9 drives] : 6 data + 3 parity shards | The front end cuts the data into 6 data shards, adds 3 parity shards, and writes all 9 in parallel, 3 per zone.
+  Storage nodes -> Front end : 8 of 9 on disk | Node n9 is slow, but the write quorum of 8 of 9 is reached.
+  Front end -> Index [db: Raft x3] : record: stripe 88 | The front end commits the metadata record in the index. This commit makes the object visible.
+  Front end -> Client : 200 ETag | Only after the index commit does the client get 200 OK. The slow shard finishes later.
+  Scrubber [worker: scrub and repair] ~> Storage nodes : verify checksums | The scrubber reads every shard to find silent corruption before a second failure happens.
+  * Storage nodes: zone z3 lost | Each stripe loses 3 shards and keeps 6, which is enough to read. Reads cost more because they need decoding.
+  Scrubber ~> Storage nodes : rebuild lost shards | Repair workers rebuild the lost shards from the survivors and write them to healthy drives.
+
+@@ job-scheduler
+flow:
+  Scheduler [svc: S1 owns the shard] -> Jobs DB [db: 256 shards] : insert run (J, 09:00) | At 09:00:00 S1 inserts one run row in a transaction and sets next_run_at. A unique key stops duplicates.
+  Scheduler 2 [svc: S2 wrong owner] -x> Jobs DB : insert (J, 09:00) | S2 wrongly thinks it owns the shard. The insert hits a duplicate key and is ignored.
+  Jobs DB -> Fair queues [queue: tenant x priority] : run (J, 09:00) | The queued run waits in a fair queue, so one tenant with many jobs cannot starve the others.
+  Fair queues -> Worker [worker: 64 slots] : lease token 7 | Worker W1 takes the run with a 60 s lease. It sends heartbeats every 15 s.
+  Worker -> Target [svc: HTTP or container] : call J, run id | The worker calls the target with the run id as an idempotency key, so a second run is safe.
+  Worker -x> Fair queues : no heartbeat | W1 crashes. Heartbeats stop, and the lease expires after 60 s.
+  Reaper [worker: finds expired leases] ~> Fair queues : requeue, attempt 2 | The reaper finds the run in state running with an old lease and puts it back with a retry delay.
+  Fair queues -> Worker : lease token 8 | Worker W2 takes the run with token 8. A late write from W1 with token 7 is rejected.
+
+@@ metrics-monitoring
+flow:
+  Pod [svc: exposes /metrics] -> Agent [worker: scrape every 10 s] : GET /metrics | The agent scrapes the pod at t=100 s and reads http_requests_total 5120.
+  Agent -> Distributor [svc: ring and limits] : remote write t=100, 5120 | The agent sends the sample to the nearest distributor. It checks the tenant limits first.
+  Distributor -> Ingesters [db: WAL and head] : series, t=100, v=5120 | The distributor hashes the series and sends it to 3 ingesters, one per zone.
+  * Ingesters: i1 ok, i2 ok, i3 slow | Quorum 2 of 3 is reached. The slow third ingester catches up later.
+  Distributor -> Agent : 200 OK | The agent gets success after the quorum. Any one ingester or one zone can fail without losing writes.
+  Ingesters ~> Object store [store: 2 h blocks] : upload block | Every 2 hours each ingester writes its head to a block and uploads it. The compactor later merges the copies.
+  Ruler [worker: rules every 60 s] -> Ingesters : rate over 5m | The ruler reads recent data and finds that rule HighErrorRate is true for 5 minutes.
+  Ruler -> Alert manager [svc: group and dedupe] : alert FIRING | The alert moves from pending to firing. The alert manager groups and removes duplicates.
+  Alert manager -> Pager [ext: on-call] : page HighErrorRate | The alert is routed to the pager or chat of the on-call engineer.
+  Distributor -x> Agent : 429 series limit | A new request_id label grows series from 50 million to 120 million. The tenant limit rejects new series, so other tenants are safe.
+
+@@ sso-gateway
+flow:
+  Browser [client: browser] -> Gateway [gateway: Envoy] : GET /orders | The browser has no session cookie, so the gateway starts the authorization code flow with PKCE.
+  Gateway -> Browser : 302 /authorize | The gateway redirects the browser to the identity provider with random state, nonce and a PKCE challenge.
+  Browser -> IdP [svc: identity provider] : login, MFA | The user logs in at the IdP. The IdP creates its own session S1 and sets a cookie.
+  IdP -> Browser : 302 /callback?code=C1 | The IdP redirects back with a one-time code that is valid for about 60 s.
+  Gateway -> IdP : POST /token, C1 + verifier | The gateway swaps the code and the PKCE verifier for tokens on the back channel.
+  + IdP -> Gateway : ID, access 10 min
+  Gateway -> Session store [cache: Redis sessions] : sess:abc = tokens | Tokens stay on the server. The browser only gets a session cookie, so scripts cannot steal tokens.
+  Gateway -> Orders [svc: orders service] : GET /orders, internal JWT | The gateway sends a short-lived internal token over mTLS, so services do not trust a plain header.
+  Gateway ~> IdP : refresh token | When the 10 minute access token ends, the gateway gets a new one with the refresh token.
+  Gateway -x> Session store : GET sess:abc (lost) | If Redis fails over, recent sessions are lost. The user sees a login prompt, then an SSO redirect, because IdP session S1 still exists.
+
+@@ email-service
+flow:
+  Sender [ext: remote mail server] -> SMTP edge [gateway: TLS and spam checks] : DATA, 40 KB | The sender finds our edge by MX records. The edge checks IP reputation, the recipient, SPF, DKIM, DMARC and spam.
+  SMTP edge -> Blob store [store: erasure coded] : raw message | Before it answers, the edge writes the raw message to the blob store.
+  SMTP edge -> Delivery queue [log: replicated log] : delivery record | The edge also writes a delivery record to a durable, replicated queue.
+  SMTP edge -> Sender : 250 queued | Only now does the edge answer 250. The message is our job, and the sender may delete its copy.
+  Delivery queue -> Delivery worker [worker: delivery] : msg | A delivery worker takes the record from the queue and finds the shard of the user.
+  Delivery worker -> User shard [db: shard 4172] : deliver(msg) | One transaction inserts the message row, sets label INBOX and adds the next history id, 90211.
+  * User shard: unread +1 | The commit is done. The queue record is removed, and the inbox has 1 new message.
+  User shard ~> Phone [phone: Ana's phone] : push, history 90210 | The phone gets a push and asks for history since 90210. Then it shows the message.
+  Delivery worker -x> Delivery queue : ack lost, retry | The worker crashes after the commit. The retry finds the row and returns success, so there is no duplicate.
+
+@@ stock-exchange
+flow:
+  Member [client: broker] -> Gateway [gateway: risk checks] : BUY 12 @ 101 (A) | The gateway decodes the binary order. It checks session sequence, risk limits and price bands in a few microseconds.
+  Gateway -> Sequencer [svc: seq no + timestamp] : validated order A | The sequencer is the one point that decides who was first. It gives the order sequence number 7001.
+  Sequencer -> Backup [svc: memory copy] : 7001 = BUY 12 @ 101 | The input is copied to the memory of another machine before it is used. This is faster than fsync to disk.
+  Sequencer -> Matching engine [svc: one thread per book] : 7001 = BUY 12 @ 101 | The engine reads the ordered input. Best ask 101 is at or below the limit, so it matches 5 @ 101.
+  * Matching engine: bid 101 x7 (A) | The 101 ask level is empty and removed. The limit 101 is below ask 102, so the other 7 rest as a bid.
+  Matching engine -> Market data [svc: multicast A and B] : Trade 5 @ 101 | The trade and the book changes leave in order, as events with sequence numbers.
+  Market data -> Member : feed seq 8200-8202 | Everyone gets the same feed at the same time, on two redundant lines, A and B.
+  Sequencer ~> Hot standby [svc: same stream] : 7001 = BUY 12 @ 101 | The standby reads the same ordered input, so it holds the same state as the primary.
+  Matching engine -x> Hot standby : primary dies | The standby has every committed input. After the quorum agrees, it becomes primary and continues from the last sequence number.
+
+@@ news-feed
+flow:
+  Author [client: author app] -> Post service [svc: post.create] : POST /v1/posts | The client posts through the gateway. The author has 200 followers.
+  Post service -> Posts store [db: RF=3] : write post 9001 | The post is stored durably in the posts store before anything else happens.
+  Post service -> Kafka [topic: post.created] : post 9001 created | The service publishes the event and answers the author with 201.
+  Kafka ~> Fan-out worker [worker: reads the topic] : post 9001 | A worker reads the event and gets the 200 followers of the author from the follow graph.
+  Fan-out worker ~> Redis [cache: tl:uid timelines] : ZADD 9001 | The worker inserts post id 9001 into each follower's list. A repeat of this insert gives the same state.
+  Reader [client: follower f1] -> Timeline service [svc: merge + hydrate] : GET timeline | Follower f1 opens the app. The service reads the precomputed list of post ids.
+  Timeline service -> Redis : ZREVRANGE tl:f1 | The list holds ids 9001 and 8990. Posts of celebrities are pulled and merged at read time.
+  Timeline service -> Ranker [model: light + heavy] : ids + features | The ranker orders about 1,500 candidate posts, then the service fetches the bodies in bulk.
+  Timeline service -> Reader : 20 posts + next_cursor | The page has 20 posts and a cursor. The cursor avoids repeated items when new posts arrive.
+  Timeline service -x> Ranker : timeout 150 ms | If the ranker is slow, a circuit breaker opens. The user gets the chronological list, not an error.
+
+@@ chat
+flow:
+  Alice [phone: Alice] -> Gateway G3 [gateway: holds Alice's socket] : SEND m1 | Alice's phone sends the encrypted message over its open connection.
+  Gateway G3 -> Message service [svc: stateless] : SEND m1 | The gateway checks the rate limit and passes the message to the message service.
+  Message service -> Inbox store [db: Bob's inbox] : server_seq 41 = m1 | The service writes the ciphertext into Bob's inbox. server_seq 41 gives the order at the receiver.
+  Message service -> Gateway G3 : ACK m1 | The ACK is sent as soon as the message is stored, so Alice sees one tick.
+  Message service -> Registry [cache: user to gateway] : lookup bob | The registry says Bob is connected to gateway G7. Entries expire after 60 s.
+  Message service -> Gateway G7 [gateway: holds Bob's socket] : DELIVER 41 | The service sends the message through the gateway that holds Bob's connection.
+  + Gateway G7 -> Bob [phone: Bob] : DELIVER 41
+  Bob -> Gateway G7 : RECEIVED 41 | Bob's phone confirms. The inbox entry is deleted, and a receipt goes to Alice, who sees two ticks.
+  + Gateway G7 -> Message service : RECEIVED 41
+  Message service ~> Push [ext: APNs or FCM] : wake Bob's phone | If the registry has no entry for Bob, the message stays in the inbox. A push wakes the sleeping phone.
+  Gateway G7 -x> Bob : connection lost | If G7 crashes, Bob's phone sees a closed socket. It reconnects with backoff and jitter and reads its inbox, so no message is lost.
+
+@@ notifications
+flow:
+  Order service [svc: product service] -> Notification API [svc: validate and dedupe] : POST /v1/notifications | The outbox relay of the order service calls the API. The API stores the request first.
+  + Notification API -> Order service : 202 Accepted
+  Notification API -> Kafka [topic: notif.high] : order 123 shipped | Topics are split by priority, and partitioned by user id. This keeps the messages of one user in order.
+  Kafka -> Policy + renderer [worker: prefs and template] : n1 | The worker checks dedupe, preferences and quiet hours. User 7 wants push for order updates. Then it fills the template.
+  Policy + renderer -> Push dispatcher [worker: HTTP/2 to APNs] : Your order 123 shipped | The text is ready in the language of the user. The push dispatcher keeps long-lived HTTP/2 connections.
+  Push dispatcher -> APNs [ext: APNs or FCM] : POST /3/device/<token> | The dispatcher sends the push over an HTTP/2 stream.
+  + APNs -> Push dispatcher : 200
+  Push dispatcher ~> Status log [log: sent and opened] : n1 push sent | Every result goes to the status log, which feeds analytics.
+  Push dispatcher -x> APNs : 503, retryable | The provider has a short outage. Timeouts, 429 and 5xx are retryable. An invalid token is permanent, and the token is deleted.
+  Push dispatcher ~> Retry topic [topic: backoff] : retry n1 | Delays are 1 s, 5 s, 30 s, 5 min and 1 h, with jitter. After 5 attempts the message goes to a dead letter queue.
+
+@@ web-crawler
+flow:
+  Frontier [queue: sharded by host] -> Fetcher [worker: event loop] : a.com /x | The heap says host a.com may be fetched now. The back queue of a.com gives the URL /x.
+  Fetcher -> Site [ext: a.com] : GET /x | The fetcher has checked robots.txt in its cache. Then it opens a connection with keep-alive and TLS reuse.
+  Site -> Fetcher : 200, 100 KB | The page arrives in 400 ms. It contains 10 links.
+  Fetcher -> Parser [worker: parse and hash] : page + 10 links | The parser extracts the text and the links, and computes the content hash.
+  Parser -> Content store [store: S3 + url_state] : a.com/x saved | The hash is new, so the page is stored. This is the input of the indexer.
+  Parser -> URL filter [svc: normalise + Bloom] : 10 links | The filter normalises each URL and asks the Bloom filter. 7 links are new, and 3 were seen.
+  URL filter ~> Frontier : 7 new URLs | The new URLs go to the shard that owns their host. One shard owns a host, so politeness needs no coordination.
+  * Frontier: a.com back at 4 s | a.com returns to the heap at now + 10 x 0.4 s = 4 s. The wait is 10 times the fetch time.
+  Fetcher -x> Site : timeout | A fetch can fail by timeout, 5xx or 429. The retry delay doubles: 1 hour, 4 hours, 1 day, 4 days, with jitter.

@@ -8,7 +8,7 @@ Serves the web app from web/ and a JSON API:
   GET  /api/graph                      every concept (summary), links, tours, layer essays (summary), stats
   GET  /api/read/<id>                  full read for a concept or a layer essay (L0..L5); concepts include "scenes" (animated scenes, full)
   GET  /api/scenes?concept=<id>        every animated scene in full (or one concept's); summaries are in /api/graph -> scenes
-  GET  /api/patterns?concept=<id>      every architecture pattern in full, with its scene (or one concept's); summaries and the
+  GET  /api/patterns?concept=<id>      every architecture pattern in full, with its diagram (or one concept's); summaries and the
                                        pattern catalog are in /api/graph -> patterns, pcatalog; each read carries "patterns" in full
   GET  /api/search?q=...&limit=20      full-text search over every read (SQLite FTS5, BM25 ranking)
   GET  /api/library?kind=book          every source in the map, grouped by work, with the concepts that cite it
@@ -42,7 +42,7 @@ MAX_BODY = 64 * 1024
 # same order as tools/kg.py SECTIONS (reading order)
 SECTIONS = ("value", "terms", "history", "how", "diagram", "animation", "example", "case", "intuition", "mistakes", "tradeoffs", "friction",
             "practice", "interview", "quiz")
-DESIGN_SECTIONS = ("summary", "requirements", "estimates", "api", "datamodel", "design", "diagram", "animation", "deepdive",
+DESIGN_SECTIONS = ("summary", "requirements", "estimates", "api", "datamodel", "design", "diagram", "animation", "arch", "deepdive",
                    "tradeoffs", "failures", "evolution", "followups")
 MAX_CODE = 60000
 
@@ -137,7 +137,7 @@ class Content:
         for s_ in self.scenes: by_concept.setdefault(s_["concept"], []).append(s_)
         for n in nodes: self.reads[n["id"]]["scenes"] = by_concept.get(n["id"], [])
         scene_list = [dict(id=s_["id"], concept=s_["concept"], title=s_.get("title", ""), n=len(s_.get("steps", []))) for s_ in self.scenes]
-        # architecture patterns (content/patterns/*.txt): full bodies (with the compiled scene) in each concept's read,
+        # architecture patterns (content/patterns/*.txt): full bodies (with the compiled diagram) in each concept's read,
         # summaries and the canonical catalog in the graph
         pats = {}
         if "patterns" in has:
@@ -149,7 +149,7 @@ class Content:
         if "handson" in has:
             for r in db.execute("SELECT concept, body FROM handson ORDER BY concept, ord"): ho.setdefault(r[0], []).append(json.loads(r[1]))
         for n in nodes: self.reads[n["id"]]["handson"] = ho.get(n["id"], [])
-        pattern_list = [dict(concept=x["concept"], i=i, title=x["title"], kinds=x["kinds"], when=x["when"], n=len(x["scene"]["steps"]))
+        pattern_list = [dict(concept=x["concept"], i=i, title=x["title"], kinds=x["kinds"], when=x["when"], n=len((x.get("arch") or x.get("scene") or {}).get("steps", [])))
                         for n in nodes for i, x in enumerate(pats.get(n["id"], []))]
         row = db.execute("SELECT value FROM meta WHERE key='pcatalog'").fetchone()
         pcatalog = json.loads(row[0]) if row else []

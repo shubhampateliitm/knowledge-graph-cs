@@ -74,6 +74,16 @@ animation:
     user (already reading the long page)                 server
     [server LRU: hit  ]   [Redis]   [links table x3]   [Kafka]+
     time: +100 ms          batch of 500 click events -->
+flow:
+  User [client: browser] -> DNS [dns: geo DNS 60 s TTL] : sho.rt | Geo DNS returns the address of the nearest region. A broken region can be left in about a minute.
+  User -> Load balancer [lb: L7 with TLS] : GET /aZ3kQ9x | The load balancer ends TLS and picks one stateless redirect server.
+  Load balancer -> Redirect [svc: redirect server] : GET /aZ3kQ9x | The server checks its in-process LRU first. The hottest links need no network call.
+  Redirect -> Redis [cache: Redis cluster] : GET aZ3kQ9x | The in-process cache missed, so the server asks Redis. A hit costs about 0.5 ms.
+  Redirect -> Links DB [db: links by code] : quorum read, 2 of 3 | Redis missed too. The server reads 2 of 3 replicas, which costs 2 to 5 ms.
+  Redirect -> Redis : SET aZ3kQ9x | The server fills Redis and its own LRU for the next click.
+  Redirect -> User : 302 Location: long URL | The server checks status and expiry, then answers 302. Later, the next click sees a disabled link.
+  Redirect ~> Kafka [log: click events] : code, time, country | The click goes to a memory buffer, then to Kafka in batches. If Kafka is down, redirects do not wait.
+  Redirect -x> User : 503 Retry-After | If the cache tier is lost, the servers shed load for cold codes with a 503 and keep the database safe.
 deepdive: Generating unique codes. There are three classic choices. First, hash the long URL with a cryptographic hash function (SHA-256) and keep 7 base62 characters. The same URL always gives the same code, but different URLs can still collide on 7 characters, and two users who shorten the same URL share one link and its statistics. Second, a counter: a global sequence turned into base62. It never collides, but sequential codes are guessable and one counter is a bottleneck. The fix is to hand each server ranges of 10,000 ids from a coordination service and scramble them with a reversible permutation. Third, random codes with a conditional insert, our choice: no coordination, not guessable, and put-if-absent gives uniqueness.
 Why random codes need the collision check: the birthday bound. With a space of N = 3.5 trillion codes, the chance that some two random codes collide passes 50% after only about 1.2 times the square root of N, about 2.2 million codes. So collisions happen in the first week. What matters is the chance that a new code hits an existing one, which is simply (links stored) / N: 6 billion / 3.5 trillion = 0.17% after 5 years. So about 1 create in 600 needs a second try, and two retries in a row happen about once in 350,000 creates.
 Hot keys. A viral link can receive 50,000 clicks per second. All of them hash to the same Redis slot and the same database partition. The in-process LRU on each redirect server takes almost all of this load: with 9 servers, each sees about 5,500 per second for that key and answers from memory. For extreme cases (a link in a TV ad), servers send Cache-Control: public, max-age=60 for codes above a click-rate threshold, so the CDN edge answers almost every request. That minute's counts then come from CDN logs.

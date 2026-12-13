@@ -20,7 +20,8 @@ Source files (plain text, easy to diff and edit):
                              Every read touched here is marked as a deep read.
 Layer essays use the ids L0 .. L5.
 """
-import glob, os, re
+import glob, os, re, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REQUIRED = ("value", "how", "intuition", "friction")
@@ -28,7 +29,7 @@ OPTIONAL = ("terms", "history", "diagram", "animation", "example", "case", "mist
 SECTIONS = ("value", "terms", "history", "how", "diagram", "animation", "example", "case", "intuition", "mistakes", "tradeoffs", "friction",
             "practice", "interview", "quiz")
 CASE_FIELDS = ("org", "year", "title", "problem", "built", "result", "lesson", "url")   # case: one line, 8 fields joined by " | "
-RAW = ("diagram", "animation")          # sections whose lines are kept as drawn (leading spaces matter)
+RAW = ("diagram", "animation", "flow")          # sections whose lines are kept as drawn (leading spaces matter)
 QA = ("quiz", "interview", "followups") # sections made of "question || answer" lines
 SEC_RE = re.compile(r"^(" + "|".join(SECTIONS) + r"|ref):\s*(.*)$")
 TERM_SEP, QUIZ_SEP = " — ", " || "
@@ -146,7 +147,7 @@ def check_animation(lines):
     return errs
 
 
-DESIGN_SECTIONS = ("summary", "requirements", "estimates", "api", "datamodel", "design", "diagram", "animation", "deepdive",
+DESIGN_SECTIONS = ("summary", "requirements", "estimates", "api", "datamodel", "design", "diagram", "animation", "flow", "deepdive",
                    "tradeoffs", "failures", "evolution", "followups")
 DESIGN_REQUIRED = ("summary", "requirements", "estimates", "design", "deepdive", "tradeoffs", "failures", "followups")
 DESIGN_RE = re.compile(r"^(" + "|".join(DESIGN_SECTIONS) + r"|ref|title|category|level|concepts):\s*(.*)$")
@@ -189,7 +190,7 @@ def load_designs(nodes, errs, extra=()):
             continue
         if sec is None: errs.append(f"{where} paragraph before any section"); continue
         if sec in RAW:
-            if len(raw) > 72: errs.append(f"{where} {sec} line longer than 72 columns")
+            if sec != "flow" and len(raw) > 72: errs.append(f"{where} {sec} line longer than 72 columns")
             cur["rd"][sec].append(line if line.startswith("== ") else raw); continue
         for t in split_display(line) if sec not in NO_CODE else [line]: check_rich(t, where, errs); cur["rd"][sec].append(t)
     seen = set()
@@ -204,7 +205,21 @@ def load_designs(nodes, errs, extra=()):
             if q.count(QUIZ_SEP) != 1: errs.append(f"design {d['id']}: followups line needs one ' || '")
         errs.extend(f"design {d['id']}: {e}" for e in check_animation(d["rd"]["animation"]))
         d["rd"] = {k: v for k, v in d["rd"].items() if v}
+        flow = d["rd"].pop("flow", None)
         d["w"] = sum(words(p) for ps in d["rd"].values() for p in ps); d["rm"] = max(1, round(d["w"] / WPM))
+        if flow:
+            # the architecture diagram (tools/arch.py), stored as one JSON paragraph so the server keeps it like any section
+            import json as _json, patterns as _pat, arch as _arch
+            fe = []
+            nodes_, order_, steps_ = _pat.parse_flow([(f"design {d['id']} flow", x) for x in flow if x.strip()], f"design {d['id']}", fe)
+            if not 3 <= len(steps_) <= 12: fe.append(f"design {d['id']}: flow has {len(steps_)} steps (need 3-12)")
+            if not 3 <= len(order_) <= 14: fe.append(f"design {d['id']}: flow has {len(order_)} nodes (need 3-14)")
+            errs.extend(fe)
+            if not fe:
+                warn = []
+                dg = _arch.compile(nodes_, order_, steps_, f"design {d['id']}", warn)
+                if len(dg["edges"]) and max(n[3] for n in dg["nodes"]) > 20 + 5 * 230: errs.append(f"design {d['id']}: flow is more than 6 columns deep")
+                d["rd"]["arch"] = [_json.dumps(dg, ensure_ascii=False, separators=(",", ":"))]
     return designs
 
 
@@ -378,7 +393,7 @@ def load(root=None, extra=(), extra_designs=()):
             continue
         if sec is None: errs.append(f"{where} paragraph before any section"); continue
         if sec in RAW:
-            if len(raw) > 72: errs.append(f"{where} {sec} line longer than 72 columns")
+            if sec != "flow" and len(raw) > 72: errs.append(f"{where} {sec} line longer than 72 columns")
             rd["rd"][sec].append(line if line.startswith("== ") else raw); continue
         for t in split_display(line) if sec not in NO_CODE else [line]: check_rich(t, where, errs); rd["rd"][sec].append(t)
 

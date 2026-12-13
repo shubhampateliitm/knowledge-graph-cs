@@ -1,0 +1,165 @@
+@@ maps
+flow:
+  Phone [phone: map and GPS] -> CDN [cdn: tile edge] : GET tile z/x/y | The phone asks for the tiles that cover the screen. On a hit, the edge answers in a few milliseconds.
+  CDN -> Tile server [svc: stateless origin] : miss, ask origin | On a miss, the edge asks a shield cache and then the tile origin.
+  Tile server -> Tile packs [store: one file per region] : HTTP range request | The origin reads one tile from a packed archive by offset and length, so there are no millions of small objects.
+  Phone -> API gateway [gateway: routes] : route A to B | The phone asks for a route. The request goes through the API gateway.
+  API gateway -> Route service [svc: regional graph shards] : route A to B | The service snaps both points to roads, runs the search on the regional graph and unpacks it into steps.
+  Route service -> ETA model [model: corrects the sum] : edge times, live speeds | Each edge gets its time from the live layer or the typical profile. The model then corrects the sum.
+  Phone ~> Probe API [svc: batched GPS] : GPS probes | Phones in navigation mode batch their positions and send them in the background.
+  Probe API ~> Probe stream [stream: Kafka] : raw traces | The probe API writes the traces to Kafka.
+  Probe stream ~> Map matcher [worker: HMM and median] : trace per vehicle | A stream job matches each trace to roads and computes a median speed per edge.
+  Map matcher ~> Route service : new speed layer | Every minute a new speed layer is published and the routers load it.
+  * Route service: traffic data delayed | If the feed is late, routers keep the last snapshot for 5 minutes. Then they blend toward typical profiles.
+
+@@ hotel-reservation
+flow:
+  Guest [user: books a room] -> Search service [svc: approximate] : city, dates, party size | Search reads an availability summary. It is approximate: it may say 2 rooms left when 1 is left.
+  Search service -> Redis [cache: availability summary] : rooms left per hotel | The summary is rebuilt from change events and lives 30 to 60 seconds.
+  Guest -> Reservation service [svc: exact booking] : POST /v1/reservations | The client makes a reservation_id (UUID), so a retry cannot create a second booking.
+  Reservation service -> Hotel shard [db: inventory and bookings] : one transaction | One transaction inserts a PENDING hold for 10 minutes and takes the rooms with a conditional update.
+  * Hotel shard: PENDING, hold 10 min | The same transaction writes an outbox row, so no booking exists without its event.
+  Reservation service -> Payment provider [ext: card payment] : charge, key reservation_id | The reservation_id is the idempotency key, so a retry cannot charge the card twice.
+  Payment provider -> Reservation service : success webhook | The handler sets the reservation to CONFIRMED only if it is PENDING and not expired.
+  Hotel shard ~> Kafka [topic: outbox events] : HoldCreated, Confirmed | A relay publishes the outbox rows in order, at least once. Consumers drop duplicates by event id.
+  Kafka ~> Redis : refresh availability | Consumers update the search index and the cache, so search catches up in seconds.
+  Reservation service -x> Guest : 409 sold_out | If fewer rows were updated than nights, the whole transaction rolls back and the guest sees sold out.
+
+@@ digital-wallet
+flow:
+  Wallet app [phone: sends money] -> Transfer service [svc: finds the shard] : POST /v1/transfers | The request carries an idempotency key, so a retry returns the old result.
+  Transfer service -> Source shard [db: Raft group] : leg 1: debit source | One local transaction debits the source with a conditional update and credits the in-flight account.
+  * Source shard: money in flight | The sum over all accounts is unchanged. The outbox row says that the credit leg is due.
+  Transfer service -> Destination shard [db: Raft group] : leg 2: credit receiver | A second local transaction debits that shard's in-flight account and credits the receiver.
+  Transfer service -> Wallet app : COMPLETED | The transfer is marked COMPLETED. There was no two-phase commit, so no row stays locked across shards.
+  Source shard ~> Kafka [topic: ledger events] : events by account id | A relay publishes the outbox rows in order for each account.
+  Kafka ~> History model [db: list my transactions] : events | The history read model, fraud checks and reconciliation read from the topic.
+  Transfer service -x> Destination shard : leg 2 lost, crash | The money stays in the in-flight account and the user sees pending for seconds.
+  Source shard ~> Destination shard : sweeper redoes leg 2 | The outbox row and the sweeper make leg 2 happen. The applied_leg row stops a second credit.
+
+@@ ad-click-prediction
+flow:
+  User app [phone: opens an app] -> Ad server [svc: targeting] : ad request | Targeting and budget pacing leave about 50 candidates for this request.
+  Ad server -> Model server [model: one batch] : 50 candidates, context | The model server holds the model and the embedding tables in memory.
+  Model server -> Feature store [cache: user features] : get user row | One call, usually served from a local cache, gives the user features.
+  Model server -> Ad server : 50 pCTR values | The model scores all candidates in one batch, then a calibration layer corrects the values.
+  Ad server -> User app : winning ad | The ad server computes eCPM = bid x pCTR x 1000, runs the auction and serves the winner.
+  Ad server ~> Event stream [stream: Kafka] : impression, request_id | The impression is logged with its features and the served pCTR.
+  Event stream ~> Trainer [worker: join and GPU training] : join by request_id | An impression waits 30 minutes for a click, then it becomes a negative. Every hour the model trains on new data.
+  Trainer ~> Model server : new model version | The server loads the new version without a restart and keeps the old one in memory for rollback.
+  Model server -x> Feature store : slow or down | The server uses the local cache or the population average and sets features_missing. Revenue falls a little.
+
+@@ ml-news-feed
+flow:
+  App [phone: opens the feed] -> Feed service [svc: builds the feed] : GET /v1/feed | The service loads the user context and starts three retrieval sources in parallel.
+  Feed service -> Inbox [cache: pushed post ids] : read inbox list | Source one holds posts that were pushed when friends posted. The pull of celebrity posts is merged with it.
+  Feed service -> ANN index [search: post embeddings] : 500 nearest posts | Source three finds posts close to the user embedding. The union is filtered to about 2,000 candidates.
+  Feed service -> Light ranker [model: cheap features] : about 2,000 candidates | A small model keeps 300. Its job is recall of the heavy ranker's best posts.
+  Light ranker -> Heavy ranker [model: multi-task net] : 300 posts | One head per event gives calibrated probabilities. They are combined into a value score.
+  Heavy ranker -> Feature store [cache: user and post data] : fetch features | Each fetch has a 30 ms timeout, so the 400 ms budget holds.
+  Feed service -> App : first page of the list | A re-ranker takes the top 100 and applies list rules, such as 2 posts per author in the top 10.
+  Post service [svc: stores the post] ~> Fan-out worker [worker: reads followers] : post event | When a user publishes a post, the worker reads the follower list in pages.
+  Fan-out worker ~> Inbox : push post id | Followers of normal authors get the post id. Posts of celebrity authors are pulled at read time.
+  Heavy ranker -x> Feature store : timeout after 30 ms | The ranker uses cached or default features and the light ranker's score. The feed is a little worse but loads.
+
+@@ visual-search
+flow:
+  Client [phone: search by photo] -> Detector [model: finds product boxes] : photo upload | The photo goes to object storage. A detector proposes boxes in 10 to 20 ms, and the user taps one.
+  Detector -> Embedding service [model: 256 numbers] : 224x224 crop | The image encoder makes a vector of 256 numbers and scales it to length 1. This takes 8 to 15 ms.
+  Embedding service -> Search service [svc: coordinator] : query vector | The coordinator sends the vector to all 40 shards in parallel.
+  Search service -> Vector shards [search: 40 shards] : ANN, top 100 each | Each shard probes 16 inverted lists and filters on attributes while it scans. The coordinator keeps the top 200.
+  Search service -> Re-ranker [model: exact cosine and GBM] : top 200 items | The re-ranker computes exact similarity, adds signals such as brand and price band, and keeps the top 50.
+  Search service -> Client : top 50 items | Diversity rules stop the list from showing 20 photos of the same item.
+  Object store [store: new images] ~> Embedding workers [worker: GPU batch of 128] : image event | A queue event starts the embedding work for each new image.
+  Embedding workers ~> Vector shards : vector to delta index | The vector is searchable within minutes. A nightly merge adds it to the main index.
+  Search service -x> Vector shards : shard node down | There are 3 replicas. A 30 ms timeout retries once on another. If a whole shard is lost, the answer lacks 2.5 percent of items.
+
+@@ video-search
+flow:
+  Client [client: search box] -> Query service [svc: query understanding] : how to tile a bathroom | The service fixes spelling, finds the language and intent, and makes a structured query.
+  Query service -> Lexical shards [search: BM25F] : structured query | Each lexical shard returns its top 100 by keyword score.
+  Query service -> Vector shards [search: video vectors] : query vector | Each vector shard returns its top 50 by cosine similarity. Both legs run in parallel.
+  Lexical shards -> Light ranker [model: GBM] : top 1,000 fused | The two lists are fused by rank: score = sum of 1/(60 + rank). The light ranker keeps 200.
+  Vector shards -> Light ranker : vector hits | Vector hits catch videos with a vague title but a clear transcript or clear frames.
+  Light ranker -> Heavy ranker [model: cross-encoder] : top 200 | The model reads the query with the title, channel and a transcript snippet.
+  Heavy ranker -> Client : ranked results | A policy layer allows 3 results from one channel in the top 10.
+  Video upload [store: new video] ~> ASR and frame workers [worker: ASR] : publish event | Title and tags are searchable in 2 minutes. The workers add transcript and frame vectors later.
+  ASR and frame workers ~> Lexical shards : enrichment event | The lexical document gets the transcript, so the video is easier to find.
+  Query service -x> Lexical shards : shard slow or down | A 100 ms deadline per leg means the service returns what it has. One missing shard drops 1 percent of videos.
+
+@@ people-you-may-know
+flow:
+  Member app [phone: People you may know] -> Serving API [svc: online ranker] : GET suggestions | The call merges lists, removes blocked people and ranks the rest.
+  Serving API -> Candidate store [db: 500 per member] : read batch list | The list was built by the daily batch job and is the main source.
+  Serving API -> Fresh list [cache: 3 day TTL] : read fresh list | This small list holds the friends of new friends from the last 3 days.
+  Serving API -> Suppression store [db: live blocks] : check blocks | The live store is the authority. A block must be strongly consistent.
+  Serving API -> Heavy ranker [model: invite model] : top 100 by batch score | The model also predicts dismiss and report. It combines the outcomes into one value score.
+  Serving API -> Member app : top 20 and reasons | A diversity step stops 20 people from one company. Each person has a reason text.
+  Spark job [worker: daily batch] ~> Candidate store : top 500 per member | The job counts 2-hop paths, adds context and scores the pairs with a light ranker.
+  Connection stream [stream: new connections] ~> Real-time generator [worker: friend of new friend] : A connects with B | The neighbours of B become candidates for A, and the neighbours of A for B.
+  Real-time generator ~> Fresh list : fresh candidates | The list has a time to live of 3 days.
+  Serving API -x> Suppression store : store unavailable | The call fails closed: it is better to show nothing than to show a blocked person.
+
+@@ event-recs
+flow:
+  App [phone: events near me] -> Ranking service [svc: event recs] : events near my cell | The request carries the user's cell and the time window.
+  Ranking service -> Geo index [search: H3 cells and time] : k-ring of cells | Hexagon cells have six neighbours at the same distance, so radius queries are uniform.
+  Ranking service -> Light stage [model: linear score] : geo and online events | A cheap score keeps the best 500. Recall of the main model's top 30 stays above 98 percent.
+  Light stage -> Main ranker [model: LambdaMART trees] : 500 candidates | Boosted trees score the candidates. A re-ranker then builds a list of 30 with category and time variety.
+  Main ranker -> Status cache [cache: live event status] : batch lookup, 30 events | A lookup of about 2 ms removes cancelled and sold-out events before the answer.
+  Ranking service -> App : 30 events and reasons | The reason text comes from the strongest feature.
+  Event stream [stream: event changes] ~> Geo index : new or changed event | The indexer applies updates in seconds. A lag alert fires at 5 minutes.
+  Light stage -x> Main ranker : model service fails | The light stage with a popularity rule serves the list. Rollback of a bad model takes a minute.
+
+@@ similar-listings
+flow:
+  Listing page [client: listing L] -> Carousel service [svc: similar listings] : GET similar to L | The service looks up the vector and the market of listing L.
+  Carousel service -> Vector index [search: HNSW 64-dim] : nearest to L | The service asks for 400 candidates, because the next stage removes most of them.
+  Carousel service -> Availability copy [cache: one minute behind] : filter dates and guests | The filter removes unavailable listings. 50 to 150 candidates remain.
+  Carousel service -> Feature store [cache: ranker features] : one batch call | The ranker needs features such as price ratio, distance and booking rate.
+  Carousel service -> Ranker [model: GBT scores] : 50 to 150 candidates | A re-ranker then picks 12 from the top 40, with at most two listings per host.
+  Carousel service -> Listing page : 12 listings | Every stage has its own timeout, and the served list is logged with a request_id.
+  Session logs [log: guest sessions] ~> Two-tower trainer [worker: contrastive] : click and book pairs | Listings that a guest viewed in one session, and especially booked, should be close.
+  Two-tower trainer ~> Vector index : index of model v38 | Embeddings, index and ranker are released as a pair. The index must match the model version.
+  Carousel service -x> Feature store : features unavailable | The service ranks by embedding similarity and price distance. P99 stays under 150 ms.
+
+@@ street-view-blurring
+flow:
+  Car [client: camera car] -> Raw bucket [store: private account] : upload panorama | A row with status uploaded is added, and the pano_id goes to a work queue.
+  Raw bucket -> Prepare worker [worker: CPU decode] : pano_id | The worker cuts the panorama into 24 tiles of 1,280 by 1,280. Tiles stay in memory.
+  Prepare worker -> Detector [model: GPU YOLO] : 24 tiles | The detector finds faces and plates. It runs in half precision with TensorRT.
+  Detector -> Merge and blur [worker: blur] : boxes and scores | Duplicate boxes from tile overlaps are merged. Boxes grow by 30 percent. The blur is irreversible.
+  Merge and blur -> Public bucket [store: blurred only] : blurred panorama | A panorama is published only if all publishing conditions hold. The system fails closed.
+  Detector ~> Drift monitor [svc: boxes per 1000 panos] : box counts by camera | An alert fires if the box rate of a camera drops more than 20 percent against its 4-week average.
+  Prepare worker -x> Dead-letter queue [queue: failed panos] : decode failed 3 times | A broken image stays private. An alert fires if the count passes 0.1 percent of daily volume.
+
+@@ assistant-training
+flow:
+  Data pipeline [worker: filter and dedupe] -> Pre-training [worker: 80-block transformer] : tokens, 128,000 vocab | Web, code and books are filtered and deduplicated. A BPE tokenizer turns them into tokens.
+  Pre-training -> Checkpoints [store: every 12 hours] : save weights | Checkpoints let the job go back more than once if bad data was already inside an earlier one.
+  * Pre-training: node swapped | A node dies a few times a day. The controller swaps in a spare and restarts from the last checkpoint. Cost: about 25 minutes.
+  Pre-training -> SFT [worker: 1M conversations] : base weights | Training on assistant tokens only teaches format, tone and instruction following.
+  SFT -> RLHF [worker: policy vs reward model] : SFT model | The policy is optimised against a reward model, with a penalty that keeps it near the SFT model.
+  Raters [user: people compare answers] ~> RLHF : 500,000 preference pairs | Each round, people compare new answers and the reward model is retrained.
+  RLHF -> Eval suite [worker: frozen gates] : candidate model | The suite covers capabilities, safety and human side-by-side tests. A model is released only if it passes every gate.
+  RLHF -x> Eval suite : reward up, win rate down | This reward hacking is seen in the human win rate. Training stops when the win rate peaks.
+
+@@ smart-compose
+flow:
+  Editor [client: email editor] -> Load balancer [lb: hash on compose_id] : prefix "Thank yo" | Each keystroke sends the subject, thread summary and typed text. One replica owns the compose_id.
+  Load balancer -> Inference replica [model: 120M student] : prompt and compose_id | The engine batches requests for at most 2 ms and reuses the KV cache for the shared prefix.
+  Inference replica -> Load balancer : "Thank you for" | Token healing lets the model pick " you". Beam search finds the best phrase of up to 8 tokens. A filter drops unsafe text.
+  Load balancer -> Editor : suggestion | The editor shows the suggestion. The service answers each keystroke within a few milliseconds.
+  Teacher [model: 2B parameters] ~> Inference replica : distilled student | Offline, the teacher trains the small student. The student is retrained every quarter.
+  Editor -x> Load balancer : no answer in 150 ms | The editor shows nothing. After 5 timeouts in a row, a circuit breaker stops requests for 30 seconds.
+
+@@ text-to-image
+flow:
+  Client [client: app] -> API gateway [gateway: auth] : prompt text | The gateway checks the user and applies rate limits.
+  API gateway -> Safety service [svc: prompt check] : check prompt | No safety check means no image: generation fails closed.
+  Safety service -> Job queue [queue: GPU jobs] : allowed prompt | A prompt expander may rewrite a 5-word prompt into a richer one, as the model was trained on 60-word captions.
+  Job queue -> GPU worker [worker: diffusion] : job and seed | The worker encodes the text, runs 20 to 30 denoising steps, then the VAE decoder makes pixels.
+  GPU worker -> Image store [store: WebP] : image after output check | Each image goes through an output classifier. Images that pass are watermarked and stored.
+  Image store -> Client : image | The client receives the finished image.
+  Training job [worker: rectified flow] ~> GPU worker : new model version | A release goes to 1 percent of traffic first. Rollback is a change of the model version pointer.
+  GPU worker -x> Job queue : heartbeat missing | The scheduler sees it in under 5 seconds and re-queues the job. The fixed seed gives the same image.

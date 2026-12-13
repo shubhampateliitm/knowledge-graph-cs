@@ -97,6 +97,15 @@ animation:
 == The filter passes it. It is stored and the search index is updated.
   caption table : (a41f, en, short) -> "A brown dog jumps ..."
   event: caption ready -> search index, asset metadata, CDN
+flow:
+  App [client: photo app] -> Upload service [svc: verify + renditions] : upload photo | The app uploads the photo. The service checks it and makes the 640 pixel rendition.
+  Upload service -> Object store [store: original + 640 px] : write renditions | Both files are saved. The caption job will read the small rendition, because decoding it takes 4 ms, not 60 ms.
+  Upload service -> Queue [queue: image created] : image created id 9917 | The upload does not wait for the caption. An event goes to the queue.
+  Queue -> Worker [worker: caption worker] : image created | A worker takes the event and computes the SHA-256 of the image.
+  Worker -> Cache [cache: caption cache] : a41f, en, short | The worker looks up the key (content_hash, lang, kind). A hit ends the job.
+  Worker -> Captioner [model: ViT-L + 1B decoder] : batch of 64 images | On a miss the image waits for a batch. The encoder makes 32 visual tokens and the decoder writes the caption.
+  Captioner -> Caption table [db: caption by hash] : score 0.31 | The post-filter checks the image-text score and safety. A good caption is stored with its content hash. A "caption ready" event then updates search and alt text.
+  * Captioner: greedy, short only | If the queue age passes 60 seconds, the system uses greedy decoding for short captions only, which is 2 times faster.
 deepdive: What the encoder gives, and the contrastive loss. A CLIP-style model has an image encoder and a text encoder. In a batch of N pairs, it computes all N x N cosine similarities and trains each image to pick its own caption among N candidates, and each caption to pick its own image. With temperature \( \tau \), the image-to-text loss is
 \[ \mathcal{L}_{i \to t} = -\frac{1}{N} \sum_{i=1}^{N} \log \frac{\exp(s_{ii}/\tau)}{\sum_{j=1}^{N} \exp(s_{ij}/\tau)} \]
 where \( s_{ij} \) is the cosine similarity between image i and text j. With batch size 32,768 the model sees 32,767 wrong captions for every right one, so it learns fine details (a "red kite" versus a "red balloon"). The embeddings it produces are the same ones we use at serving time to score the final caption, so the encoder pays for itself twice.
@@ -219,6 +228,15 @@ animation:
 == The API signs URLs for all three and returns them.
   client <--200 [77, 91, 5512] with signed URLs-- [API]
   served_count updated; tone mix: 1 light, 1 medium, 1 dark
+flow:
+  Customer [client: customer app] -> API [gateway: faces API] : 3 faces, 25-35, smiling | A customer asks for 3 faces with an age range, a smile and balanced skin tones.
+  API -> Catalog [db: face catalog] : 2 unserved faces | The API takes two matching faces that this customer has not received before.
+  API -> Generator [model: StyleGAN2 on GPU] : seed + smile direction | For the third face, the GPU service moves the vector w along the smile direction and renders 1024 px.
+  Generator -> Identity filter [model: face embedding] : 512-number embedding | A face-recognition network turns the new face into an embedding.
+  Identity filter -> Training embeddings [store: training faces] : nearest match, under 1 ms | A matrix product on the GPU finds the closest training face. If it is too close, the face is rejected.
+  Identity filter -> Face store [store: images + C2PA] : watermark + manifest | A passing face gets an invisible watermark and a signed C2PA manifest, and is saved.
+  API -> Customer : 3 signed URLs | The API signs a URL for each face and returns all three.
+  * Identity filter: unavailable, fail closed | If the filter is down, on-demand images are not delivered. One bad face costs more than a short outage.
 deepdive: The adversarial game. A GAN trains two networks against each other. The generator G makes images from noise. The discriminator D sees real and fake images and tries to tell them apart. The original objective is
 \[ \min_G \max_D \; \mathbb{E}_{x \sim p_{data}}[\log D(x)] + \mathbb{E}_{z \sim p_z}[\log(1 - D(G(z)))] \]
 In practice the generator uses the non-saturating form, which maximizes \( \log D(G(z)) \), because the original form gives almost no gradient early in training when D wins easily. Why one pass is enough at serving time: G never needs D after training. This is the big speed advantage over diffusion, which needs many network calls per image. The price is the training game. It has no single loss that falls while quality rises, so the team watches FID and sample grids, and it can diverge.
@@ -344,6 +362,15 @@ animation:
 == Safety check passes, watermark added, image stored, job done.
   GPU: free                              total 0.4 s
   job: done -> object store -> CDN
+flow:
+  User [client: app] -> API [gateway: image API] : prompt "a red fox in snow" | The API checks the prompt with a fast text classifier and rejects disallowed prompts.
+  API -> Queue [queue: fast tier 1024 px] : job | The job goes into the queue for its tier and size, so the scheduler can batch jobs of the same shape.
+  Queue -> Worker [model: DiT on GPU] : job + seed 41 | A worker that already has the model loaded takes the job and makes random noise from the seed.
+  Worker -> Prompt cache [cache: text encoder output] : prompt_hash | The text encoders turn the prompt into token vectors. A cache keeps the result for popular prompts.
+  * Worker: step 4 of 4 | The denoiser has run 4 times. The fox, the fur and the shadows are clear.
+  Worker -> Image store [store: images] : 1024 x 1024, watermark | The VAE decodes the latent to pixels. The safety check passes, and the image is stored.
+  API -> User : job done + image URL | The user receives the image about 0.4 seconds after the request.
+  API -x> User : 429 + retry hint | At peak the queue is bounded. A full queue answers 429 with a retry hint and does not grow without limit.
 deepdive: The denoising objective. In training, a clean latent x is mixed with noise: \( x_t = \sqrt{\bar\alpha_t}\,x + \sqrt{1-\bar\alpha_t}\,\epsilon \), where t sets how noisy it is. The network learns to predict the noise,
 \[ \mathcal{L} = \mathbb{E}_{x,\,\epsilon,\,t}\,\lVert \epsilon - \epsilon_\theta(x_t, t, c) \rVert^2 \]
 with c the text condition. Newer models use a straight-line path (rectified flow): \( x_t = (1-t)\,x + t\,\epsilon \), and the network predicts the velocity \( \epsilon - x \). A straight path is easier to follow with few steps, which is why these models distill well. At sampling time we start at pure noise and take steps along the learned direction until t = 0.
@@ -468,6 +495,16 @@ animation:
   order 4411: ranking        41 pass -> 40 deliver
 == The gallery is ready and the webhook fires. Timers start.
   order 4411: ready (53 min)   purge in/ at day 7, lora/ at day 30
+flow:
+  Customer [client: web app] -> API [gateway: orders API] : POST order | The API creates the order and gives signed upload URLs.
+  Customer -> Store [store: photos and results] : PUT 15 selfies | The customer uploads the selfies straight to object storage, under a prefix for this order.
+  API -> Workflow [svc: workflow engine] : start order | A workflow engine runs the stages. Each step has a timeout, retries and a stored result.
+  Workflow -> Validator [worker: CPU validator] : detect + cluster faces | The worker checks one face per photo and that all faces are one person. Bad photos are sent back early.
+  Workflow -> Trainer [model: GPU LoRA rank 16] : 1,200 steps | A GPU worker trains a LoRA adapter on the base model and saves a checkpoint every 200 steps.
+  * Trainer: resumed from checkpoint | A spot instance was reclaimed. The workflow restarts on another worker from the last checkpoint.
+  Trainer -> Ranker [model: 4 scoring models] : 120 candidates | The adapter makes 120 images. Models score identity, artifacts, look and prompt match.
+  Ranker -> Store : top 40 images | Weak images are dropped and near-duplicates are removed. The best 40 go to the gallery.
+  Workflow ~> Store : delete inputs at 7 days | Timers delete the inputs after 7 days and the adapter after 30 days.
 deepdive: Why LoRA, and why it is small. Fine-tuning all 3 billion weights for one customer would need about 36 GB of optimizer state and produce a 6 GB file per order. LoRA keeps the base weights frozen and learns a low-rank change to each selected matrix:
 \[ W' = W + \frac{\alpha}{r}\, B A, \quad A \in \mathbb{R}^{r \times d_{in}},\; B \in \mathbb{R}^{d_{out} \times r} \]
 With r = 16, we train 24.8 million numbers instead of 3 billion (0.8 percent). The idea is that a change needed to learn one new person lies in a small subspace of the weight space. B starts at zero, so training begins exactly at the base model. Because the change is small, many orders can share one loaded base model on a GPU: the worker swaps a 50 MB adapter in a fraction of a second. We can also merge the adapter into the weights (W' computed once) for faster generation.
@@ -592,6 +629,15 @@ animation:
   safety: 15 frames pass    watermark + C2PA added
 == The client is notified and plays the preview first.
   webhook video.done   total 7.9 min   gpu_s 3,560
+flow:
+  Client [client: web app] -> API [gateway: video API] : prompt "a dog on a beach" | The API checks the prompt with a fast text classifier.
+  API -> Rewriter [model: LLM prompt rewriter] : expand to long caption | The short prompt becomes a detailed caption, which matches the long captions used in training. It takes 1.5 s.
+  Rewriter -> Queue [queue: job queue] : job 7731 | The job waits for a node with 8 free GPUs in one NVLink domain. All 8 GPUs or none.
+  Queue -> Node [model: 8 GPUs node 42] : spec + seed | The node splits the noise latent over 8 GPUs and runs 50 denoising steps.
+  Node -> Checkpoints [store: local latent storage] : latent every 10 steps | Every 10 steps the node saves the latent. A failure then costs at most 10 steps.
+  * Node: GPU5 failed, resume at step 20 | The controller marks the node bad. A new node resumes from the last latent checkpoint.
+  Node -> Video store [store: MP4 + preview] : H.264, 3 MB | The VAE decodes the frames. A safety check samples 15 frames, and a watermark and C2PA manifest are added.
+  API -> Client : webhook video.done | The client is told that the video is ready. It plays the preview first.
 deepdive: Why attention is the problem. A video is a stack of frames, and objects move between them. To keep a dog consistent from frame 1 to frame 120, the model must let tokens in different frames look at each other. Full 3D attention lets every one of the 111,600 tokens attend to every other, which costs N^2 and is 77 percent of the compute. A cheaper layout factorizes attention: spatial attention inside each frame (31 frames x 3,600^2) followed by temporal attention across frames at the same position (3,600 positions x 31^2). For one layer at width 5,120 the full form costs 4 x N^2 x 5,120 = 255 TFLOPs, the factorized form about 8.3 TFLOPs, 31 times less. But factorized models have a harder time with large motion and camera moves, because information from a moving object must pass through several layers to reach its new position. Recent open models mostly choose full 3D attention and accept the cost, and use sequence parallelism and efficient kernels.
 The video VAE. The VAE is a 3D causal convolutional network: the encoder compresses each block of 4 frames in time and 8 x 8 pixels in space into one latent position of 16 channels; "causal" means a frame never sees later frames, so the first frame can be encoded alone, which makes image-to-video and training on single images natural (frames = 1). It does the job a codec's motion compensation does, in a learned form: both exploit the fact that frame t+1 is mostly frame t, moved. A codec predicts blocks from earlier frames with motion vectors and codes the residual; the VAE learns a representation where static content is stored once and change is stored as small differences. They differ in aim: a codec removes redundancy to cut bits (3 MB for our clip), a VAE keeps an easy-to-model grid (14 MB) with 16 channels of detail. The VAE limits quality: fine text, fast motion blur and small faces are lost in the 8 x 8 x 4 compression, which no later step can recover. Decoding is expensive and memory-hungry (tens of GB without chunking), so the decoder runs on time chunks with overlap and on spatial tiles, with a small blend at the seams.
 Parallelism in serving. Four ways to split a job across GPUs. Data parallelism runs different requests on different nodes; it adds throughput but not speed for one job. Tensor parallelism splits each matrix and needs an all-reduce twice per layer; it works but moves a lot of data for 5,120-wide activations with 111,600 tokens. Pipeline parallelism puts layers on different GPUs; one request has only a few micro-batches, so most GPUs idle (pipeline bubbles), a poor fit for latency. Sequence parallelism splits the tokens: each GPU holds 1/8 of the tokens and, after an all-to-all, 1/8 of the heads with all tokens, so attention is exact. Ring attention does it by passing key and value blocks around a ring and overlaps communication with math. We use 8-way sequence parallelism, which gives a speedup of nearly 8 for one job because the communication is about 1 percent. An option is 4-way sequence parallelism plus guidance parallelism (the conditioned and unconditioned passes run at the same time on two groups of 4 GPUs), which keeps all-to-all groups smaller.
@@ -718,6 +764,16 @@ animation:
 == The app flushes the outbox in one batch. A timeout means a retry.
   network: POST /events batch b77  -> timeout
   retry in 2.3 s (backoff + jitter), same batch_id, server ignores dupes
+flow:
+  Phone [phone: news app] -> Local DB [db: SQLite feed] : read latest feed | The screen shows yesterday's feed in about 200 ms. The user never sees a spinner.
+  Phone -> Gateway [gateway: API gateway] : GET /v1/feed + ETag | In parallel the app asks for a new feed. A 304 answer costs only about 300 bytes.
+  Gateway -> Feed service [svc: feed service] : GET /v1/feed | The gateway forwards the request to the feed service.
+  Feed service -> Feed store [db: 200 ranked ids] : read list for user | The service reads the user's ranked article ids and makes a snapshot.
+  Gateway -> Phone : 200, snapshot f42 | The response carries 20 new items, about 6 KB.
+  Phone -> Local DB : write f42 | The app writes the items in one transaction. The UI sees the change and shows a "new stories" pill, but the list does not move.
+  Phone -> CDN [cdn: image CDN] : GET image, 960 variant | Thumbnails come from the memory cache, the disk cache or the CDN. A 360 point view on a 3x screen asks for 960.
+  Phone -x> Gateway : POST /events, timeout | The app sends events in a batch from its outbox. On a timeout the events stay in the outbox and the app retries.
+  Gateway ~> Events [log: Kafka] : event batch b77 | A later retry succeeds. The events go to a log for ranking and analytics.
 deepdive: Pagination and a moving ranking. If the server ranks anew on every request, page 2 may contain an item that was on page 1 (because it moved down) and skip another. A pure offset cursor makes this worse. Our snapshot fixes it: the first request stores the ranked list of up to 200 ids for 30 minutes and gives it an id. The cursor names the snapshot and the next position. A page is then a slice of a fixed list. Cost: 200 ids x 16 bytes = 3.2 KB of memory per active user for 30 minutes; with 1 million active users that is 3.2 GB in the key-value store, cheap. If the snapshot has expired (the phone slept for an hour), the server answers with a cursor-expired code and the client starts a fresh page one, keeping the old items until the new ones arrive. For pages beyond 200 items the server builds a second snapshot with the items not yet shown.
 HTTP caching on a personalized feed. The feed is private, so the CDN must not store it. We use Cache-Control: private, no-cache with an ETag, which lets the phone store the response and revalidate it on each use. The server computes the ETag from the version number of the user's ranked list, so a 304 costs one key-value read and no card hydration. Articles and images are the same for everyone and carry long lifetimes. Articles use max-age=300 with stale-while-revalidate=60: the CDN and phone can serve a copy up to 5 minutes old without asking, and for another minute while refreshing in the background. When an editor corrects an article, the updated_at in the feed item changes, and the client refetches the body by comparing it with the stored value, so freshness does not depend on the CDN time-to-live. Images use content-hashed URLs; a changed image has a new URL, so they can be immutable and never need a purge.
 Eviction and the cost of a bad policy. LRU by bytes suits images, because re-use follows recency. For feed rows and article bodies we use a mix: keep the newest 300 feed items, the article bodies of the last 7 days that the user opened, and every bookmark. A pure LRU would evict a bookmark that the user has not opened for a month, which breaks the promise of offline reading. The memory cache must also react to system pressure: on a low-memory signal (onTrimMemory on Android, a memory warning on iOS) we drop the memory cache to a quarter of its size. The OS can kill a background app without notice, so state that matters is in the database, never only in memory.

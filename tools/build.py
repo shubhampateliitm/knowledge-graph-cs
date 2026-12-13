@@ -238,7 +238,7 @@ def standalone(data, out):
                     + _script(read("lzma.js")) + "\n" + _script(read("inflate.js")))
     html = html.replace('<link rel="stylesheet" href="app.css">', "<style>\n" + read("app.css") + "\n</style>")
     for name, body in (("vendor/temml.min.js", "/* Temml 0.13.5 (MIT License, https://temml.org), LaTeX to MathML */\n" + read("vendor", "temml.min.js")),
-                       ("rich.js", read("rich.js")), ("scene.js", read("scene.js")), ("langharness.js", read("langharness.js")), ("algo.js", read("algo.js")), ("pm.js", read("pm.js"))):
+                       ("rich.js", read("rich.js")), ("scene.js", read("scene.js")), ("arch.js", read("arch.js")), ("langharness.js", read("langharness.js")), ("algo.js", read("algo.js")), ("pm.js", read("pm.js"))):
         tag = '<script src="%s"></script>' % name
         assert tag in html, "index.html placeholder changed: " + tag
         html = html.replace(tag, _script(body))
@@ -358,6 +358,8 @@ def load_patterns(node_ids):
     import patterns
     pats, cat, errs = patterns.load(node_ids)
     errs += patterns.check_scenes(pats, node_ids)
+    for ps in pats.values():       # the read shows the architecture diagram (tools/arch.py); the old scene is only validated
+        for x in ps: x.pop("scene", None)
     catalog = [dict(c, n=sum(1 for ps in pats.values() for x in ps if c["id"] in x["kinds"])) for c in cat.values()]
     return [x for c in pats for x in pats[c]], catalog, errs
 

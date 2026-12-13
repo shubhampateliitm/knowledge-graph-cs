@@ -822,7 +822,7 @@ function patternsHTML(id, list){
     <div class="ap-scene" data-apscene="${i}"></div>
     ${x.used?`<p class="ap-used"><b>Used by.</b> ${RI(x.used)}</p>`:""}${x.avoid?`<p class="ap-avoid"><b>Avoid when.</b> ${RI(x.avoid)}</p>`:""}
     ${(x.refs||[]).length?refsHTML(x.refs):""}</div>`;
-  return `<p class="stand-sum">How real systems place ${esc(N[id].label)} among other components. ${list.length>1?`${list.length} patterns: pick one above. `:""}Step through each diagram with Back and Next, or press Play.</p><div class="ap-wrap" data-pats="${id}">${tabs}${list.map(panel).join("")}</div>`;
+  return `<p class="stand-sum">How real systems place ${esc(N[id].label)} among other components. ${list.length>1?`${list.length} patterns: pick one above. `:""}Each diagram opens with the whole system and numbered steps; then walk through it one step at a time.</p><div class="ap-wrap" data-pats="${id}">${tabs}${list.map(panel).join("")}</div>`;
 }
 /* hands-on practice links (content/handson/): places on the web to try the idea, free and open-source first */
 const HO_KIND = {playground:"Playground", simulator:"Simulator", puzzles:"Puzzles", exercises:"Exercises", lab:"Lab", ctf:"CTF", game:"Game", dataset:"Dataset", kata:"Kata"};
@@ -841,6 +841,7 @@ function patTab(wrap, i){
   wrap.querySelectorAll(".ap-panel").forEach((p,j)=>{ p.hidden = j!==i; });
   wrap.querySelectorAll(".ap-scene").forEach(h=>{ const old = h.firstElementChild && h.firstElementChild.__player; if(old) old.destroy(); h.innerHTML=""; });
   const host = wrap.querySelector(`[data-apscene="${i}"]`);
+  if(host && window.DTSArch && list[i].arch) return window.DTSArch.mount(host, list[i].arch, {title:list[i].title});
   return host && window.DTSScene && list[i].scene ? window.DTSScene.mount(host, list[i].scene, {title:false}) : null;
 }
 function mountPatterns(root, at){
@@ -1050,7 +1051,8 @@ function designRead(d){
   if(rd.estimates) h += sec("estimates", NO(), "Back-of-the-envelope estimates", `<div class="example estimates">${PR(rd.estimates)}</div>`);
   if(rd.api) h += sec("api", NO(), "API", `<div class="apilist">${rd.api.map(p=>{ const m=p.match(/^((?:GET|POST|PUT|PATCH|DELETE)\s+\S+?(?:\s+\([^)]{1,40}\))?)\.?\s+([A-Z][\s\S]*)$/); return m?RP(m[2], {pre:`<code class="ep">${esc(m[1])}</code> `}):RIN(codeish(p)); }).join("")}</div>`);
   if(rd.datamodel) h += sec("datamodel", NO(), "Data model", rd.datamodel.map(p=>RIN(codeish(p))).join(""));
-  if(rd.design||rd.diagram||rd.animation) h += sec("design", NO(), "High-level design", PR(rd.design) + diagramHTML(rd.diagram) + animHTML(rd.animation));
+  // a design with a flow gets the architecture diagram (web/arch.js); the ASCII drawing and text animation stay for the others
+  if(rd.design||rd.diagram||rd.animation||rd.arch) h += sec("design", NO(), "High-level design", PR(rd.design) + (rd.arch && window.DTSArch ? `<div class="ap-scene" data-darch="1"></div>` : diagramHTML(rd.diagram) + animHTML(rd.animation)));
   if(rd.deepdive) h += sec("deepdive", NO(), "Deep dives", rd.deepdive.map(p=>RIN(labels(p))).join(""));
   if(rd.tradeoffs) h += sec("tradeoffs", NO(), "It depends: trade-offs", tradeoffsHTML(rd.tradeoffs));
   if(rd.failures) h += sec("failures", NO(), "Failure modes", failuresHTML(rd.failures));
@@ -1141,6 +1143,8 @@ async function renderReader(){
   const sp = mountScenes(el, c.scene);
   if(c.scene && sp){ const w=$("rs-watch"); if(w) w.scrollIntoView({block:"start"}); try{ sp.root.focus({preventScroll:true}); }catch(e){} }
   const pp = mountPatterns(el, c.pat);
+  const dh = c.type==="design" && el.querySelector("[data-darch]"), dd = dh && DES_FULL[c.id];
+  if(dh && dd && dd.rd.arch){ try{ window.DTSArch.mount(dh, JSON.parse(dd.rd.arch[0]), {title:"The request path"}); }catch(e){ dh.textContent = ""; } }
   if(c.pat!==undefined){ const w=$("rs-apat"); if(w) w.scrollIntoView({block:"start"}); const t=el.querySelector(`.ap-tab[data-aptab="${c.pat}"]`); try{ (t||(pp&&pp.root)||w).focus({preventScroll:true}); }catch(e){} }
 }
 function updProg(){

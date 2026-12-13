@@ -34,8 +34,16 @@ ref: kind | Title | Authors or org, year | url (0-3 lines; kinds: paper, book, b
 - 3–10 step lines (each line without "+" is one animation step) and 3–10 nodes.
 - A node is named by its label, at most 22 characters. Give the shape and sub text on first use only, then write
   the plain label. Labels are case-sensitive: `orders topic` and `Orders topic` are two nodes.
-- Shapes: `svc` (default box), `client`, `user` (rounded), `db`, `store`, `cache`, `lake` (cylinder), `log`,
-  `queue`, `topic` (monospace cell), `model` (circle), `note`. The sub text is a short second line (≤ 24 chars).
+- Kinds (each has one icon, one colour and a fixed row; see `DIAGRAMS.md`). The sub text is a short second line
+  (≤ 24 chars). No commas inside `[kind: sub]`.
+  - Clients row: `client`, `browser`, `phone`, `device`, `user`
+  - Edge row: `lb`, `gateway`, `proxy`, `cdn`, `dns`
+  - Services row: `svc` (default), `worker`, `job`, `model`, `agent`, `note`
+  - Messaging row: `queue`, `topic`, `log`, `stream`
+  - Data row: `db`, `store`, `cache`, `lake`, `search`, `index`
+  - Outside systems row: `ext` (a payment provider, an email service, a partner API)
+  - A plain `svc` whose name says what it is (for example "Redis", "Kafka", "S3", "Load balancer") gets that
+    kind automatically.
 - Message labels at most 26 characters. Captions: one or two plain sentences that say what happens and why.
 - The layout is automatic: left-to-right columns by longest path; replies that go back (B -> A) do not add columns.
   At most 6 columns and 5 nodes per column. Prefer 3–5 columns.

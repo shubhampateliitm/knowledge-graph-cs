@@ -1,0 +1,168 @@
+@@ llm-serving
+flow:
+  Client [client: chat app] -> Global LB [lb: nearest region] : POST /chat, stream | The client sends the chat over HTTPS, and the load balancer picks a nearby region with free capacity.
+  Global LB -> API gateway [gateway: auth + token limits] : tokenized request | The gateway checks the key, the plan and the maximum prompt size. Limits count tokens, not requests.
+  API gateway -> Redis [cache: token bucket per key] : take input + max_tokens | The bucket takes the input tokens and the output estimate at admission, and the gateway corrects it when the answer ends.
+  API gateway -> Router [svc: prefix hash + load] : prompt, first blocks | The router prefers the replica that served this prompt prefix before, because it still holds the KV blocks.
+  Router -> Replica [model: 70B on 2 x H100] : 1,400 tok cached | The replica reuses 1,400 cached tokens, so only 600 new tokens need prefill. Cache affinity saves this work.
+  * Replica: KV pool 66% used | One pass decodes a token for A, B and C and prefills 600 tokens for the new request. The first token comes after about 120 ms.
+  Replica -> API gateway : tokens over gRPC | Each pass adds one token to every sequence, and the gateway turns the tokens into text.
+  API gateway -> Client : SSE token events | The gateway sends the text as server-sent events, one token every 25 to 50 ms.
+  Replica ~> Usage log [log: Kafka billing] : tokens in, out, cached | When the request ends, a billing event goes to Kafka for metering and quotas.
+  Replica -x> API gateway : stream broken | A GPU fails and about 170 streams break. The gateway retries on another replica with the sent text added to the prompt.
+
+@@ rag-search
+flow:
+  Maya [user: employee] -> API [gateway: auth + principals] : Parental leave question | Maya asks a question. The API loads her principals (user, eng, de-staff) and adds them as a filter.
+  API -> Search cluster [search: BM25 + HNSW + ACL] : tenant T + ACL filter | Keyword search and vector search each return 100 chunks, and the ACL filter runs inside the engine.
+  Search cluster -> Reranker [model: cross-encoder] : RRF, 140 chunks | Reciprocal rank fusion merges the two lists to about 140 chunks. The reranker scores the top 50.
+  Reranker -> Answer model [model: LLM] : 8 passages, 3,800 tok | The reranker keeps 8 passages, and the prompt is built from them. Retrieval took 230 ms.
+  Answer model -> Maya : answer cites [2][5] | The model streams an answer with citations. A check keeps only ids that exist, and sources show as links.
+  Sources [ext: Drive and Confluence] ~> Sync service [worker: rate limited] : change API, webhook | Sync service reads the changed document and its permissions. A slow re-crawl is the safety net.
+  Sync service ~> Search cluster : chunks, vectors, ACL | Chunks of about 400 tokens are embedded in GPU batches. The document is visible after about 1 second.
+  Reranker -x> Maya : no answer, low score | If the best reranker score is below a threshold, the system refuses. A confident wrong answer is the worst failure.
+
+@@ feature-store
+flow:
+  Model service [svc: ranker] -> Feature server [svc: batched multi-get] : user:42 at 12:00:02 | The model service asks for the features of user 42 at serve time.
+  Feature server -> Online store [cache: Redis or Dynamo] : multi-get user:42 | The server sends one batched read per shard and checks the TTL of each value.
+  Feature server -> Model service : clicks_24h = 5 | The latest value is 5, from the event at 11:00. The model uses 5.
+  Feature server ~> Feature log [log: Kafka to Delta] : (42, 5, 11:00) | The log keeps the value that was really served, so training can use the same value.
+  Flink job [worker: windows and watermark] -> Online store : write 9, ts 12:30 | A click at 12:30 makes the count 9. Flink writes it only if its event time is newer.
+  Flink job -x> Online store : write 5, ts 11:00 | A replay sends an old value. The conditional write rejects it, so a value never moves back.
+  Flink job ~> Offline store [lake: Delta per view] : row (42, 12:30, 9) | The same row format goes to the offline table, so batch and streaming agree.
+  Training job [worker: Spark as-of join] -> Offline store : label user 42 at 12:00 | The join picks the newest value with event time at or before 12:00, which is 11:00 = 5. The 12:30 value is future data.
+
+@@ cdc-lakehouse
+flow:
+  Orders DB [db: MySQL orders] -> Debezium [worker: Kafka Connect] : binlog: qty 1 to 2 | The app updates order 7. Debezium reads the binlog like a replica and sees the change.
+  Debezium -> Kafka [topic: one topic per table] : key 7, u, pos=140 | The change event has before and after values and a source position. The key is the primary key.
+  Kafka -> Spark job [worker: Structured Streaming] : micro-batch, 2 min | Every 2 minutes, Spark reads the new events of a group of tables.
+  Spark job -> Bronze [lake: Delta change log] : +u 7 qty=2 pos=140 | Bronze keeps every event. This history can be replayed at any time.
+  Spark job -> Silver [lake: Delta current state] : MERGE if pos > silver pos | The batch position 140 is above the silver position 100, so the row is updated.
+  * Silver: orders 7 qty=2 pos=140 | Silver now mirrors the source. Silver keeps the position of each row.
+  Spark job -x> Silver : replay pos=140 | After a crash the batch runs again. Position 140 is not above 140, so nothing changes.
+  Maintenance [worker: nightly job] ~> Silver : OPTIMIZE, then VACUUM | Compaction fixes small files and deleted rows. VACUUM removes files older than 7 days.
+
+@@ ads-event-pipeline
+flow:
+  Device [client: CTV app] -> Ad server [svc: picks ads] : ad request | An ad break starts, and the ad server picks 4 ads for viewer V with impression_id imp_91.
+  Ad server -> Device : VAST + token | The response carries ids only, so no data store is read on the hot path.
+  Ad server -> Serve log [topic: serve.responses] : imp_91, price, creative | The full response goes to Kafka. The ad server does not wait for a database.
+  Device -> Collector [svc: validates events] : impression, token | The device plays the ad and sends an impression event with its token.
+  Collector -> Client raw [topic: client.raw] : imp_91 impression | The collector checks the event and writes it. It never blocks the device.
+  Client raw -> Publisher [worker: Flink Publisher] : event imp_91 | The task for imp_91 holds the serve response in state for 60 minutes, so the join is local.
+  + Serve log -> Publisher : response imp_91
+  Publisher -> Events [topic: ads.events.v3] : unified event | The event is enriched, and its event_id is checked for duplicates. All consumers read this one topic.
+  Events ~> Counter store [cache: frequency counters] : count 2 of cap 3 | The frequency job counts ads per profile and campaign.
+  Counter store -> Ad server : (V, campaign) = 2 | At the next decision, the ad server sees 2 and allows one more ad.
+  Publisher -x> Unmatched [topic: ads.unmatched] : no response in 60 min | If the serve response never arrives, the event goes here. An hourly Spark job joins it again from the lake.
+
+@@ ctv-device-graph
+flow:
+  TV [client: smart TV with ACR] -> Bronze [lake: Delta raw events] : device A, IP 203.0.113.9 | The TV reports what it shows. The device id is hashed, and the raw rows land in bronze.
+  Bronze -> Silver [lake: Delta sessions] : A, S1, 20:00-21:30 | The event is checked and written with an end time from the program guide: 90 minutes.
+  Silver ~> Spark job [worker: daily batch] : (A,S1)=90, (A,ip9)=1 | The daily batch adds 90 minutes for device A and show S1, and one day for A on this IP.
+  * Spark job: hh_77 = A and B and C | The IP has 3 devices in 30 days, below the limit of 12, so it is kept. Union-find joins them into one household.
+  Spark job ~> Aerospike [db: profiles + freq caps] : device A, household hh_77 | The profile job writes device and household profiles to Aerospike for fast reads.
+  Decision engine [svc: ad decision] -> Aerospike : read A, hh_77 cap | An ad request arrives for A. The engine reads the profile in 3 ms and the household cap: 2 of 3.
+  Aerospike -> Decision engine : seg sports, cap 2/3 | The engine serves the ad and records 3 of 3, so the household reaches its cap.
+  Decision engine -x> Aerospike : timeout at 10 ms | If Aerospike is slow, the engine serves a contextual ad. It never blocks the ad request.
+
+@@ acr-system
+flow:
+  TV [client: smart TV] -> Ingest [gateway: consent check] : 60 fingerprints, 600 B | With consent on, the TV sends a batch every 30 seconds. The batch holds hashes, not pictures.
+  Ingest -> Kafka [topic: acr.fp_batches] : key = device token | Kafka is partitioned by device token, so all batches of one TV stay in order.
+  Kafka -> Matcher [worker: match pool] : batch of TV V | A match node reads the batch. V has no earlier match, so it runs a full search.
+  Matcher -> Index [search: LSH over channels] : 240 probes | 4 bands for each of 60 hashes. Channel 7 at 21:00:14 agrees on 52 of 60 hashes.
+  * Matcher: V on ch7 at 21:00:44 | The winner passes a check on all 64 bits, with confidence 0.98. The next batch needs only a cheap check: 58 of 60 match.
+  Matcher -> Session builder [worker: Flink by device] : ch7 offset 21:00:14 | The Flink job starts a segment when the same content is confirmed for 10 seconds.
+  Session builder -> Segments [topic: acr.viewing_segments] : V, ch7, 21:00:14-21:22:05 | The viewer opens an app. After 70 seconds with no match, the segment closes and goes to the lakehouse.
+  Listening posts [worker: every channel feed] ~> Index : channel fingerprints | Machines in data centres compute the same hashes with exact broadcast times, so the index stays current.
+
+@@ viewing-history
+flow:
+  TV [client: player] -> Playback service [svc: validates events] : POST pos=60s, s9 | A heartbeat leaves the player. The service validates it and adds a server time.
+  Playback service -> TV : 202 Accepted | The player gets the answer at once. It does not wait for the database.
+  Playback service -> Kafka [topic: events by member id] : key = member id | All events of one member go to one partition, so one consumer sees them in order.
+  Kafka -> History writer [worker: coalesce] : s9 pos 120s | The writer keeps the newest position for a few seconds. Two heartbeats become one write.
+  History writer -> live_vh [db: Cassandra recent] : upsert LOCAL_QUORUM | Two of three replicas acknowledge the write.
+  + History writer -> Summary cache [cache: continue watching] : ep3 at 120s
+  Phone [phone: second device] -> History service [svc: data access layer] : GET /continue-watching | The member picks up a phone. Clients never talk to Cassandra directly.
+  History service -> Summary cache : read ep3 | The cache has the answer.
+  History service -> Phone : ep3 at 120s | The answer comes in a few milliseconds.
+  History service ~> compressed_vh [db: Cassandra rolled up] : roll-up, version v8 | A read finds 400 live records, so a background task writes version v8, reads it back, then deletes v7.
+  * Summary cache: cold after restart | All reads go to Cassandra, about 100 times more than usual. The service allows one loader per key, and the others wait.
+
+@@ live-video-fanout
+flow:
+  Broadcaster [phone: live streamer] -> Ingest PoP [gateway: nearest site] : RTMPS stream 77 | Anycast and DNS send the phone to a close site. The site checks the stream key.
+  Ingest PoP -> Encoder host [worker: ladder 1080p to 360p] : backbone to DC 4 | The stream id is hashed to a data center. The host makes four renditions.
+  Encoder host -> Packager [worker: 2 s segments] : 1080p 720p 480p 360p | The packager cuts each rendition into segments of 2 seconds and writes the playlist.
+  Packager -> Origin [cache: newest segments] : write seg_120 | The origin holds the newest segments next to the encoder.
+  Origin ~> Replay blob [store: replay copy] : segments | Segments are also saved to a blob store, so people can watch the stream later.
+  Viewer [client: HLS or DASH player] -> Edge [cdn: edge cache] : GET seg_120, 1M viewers | One million viewers on one edge ask for seg_120. The first request misses.
+  Edge -> Shield [cdn: regional shield] : 1 GET seg_120 | The edge holds the other 999,999 requests in a queue and sends only one request up.
+  Shield -> Origin : 1 GET seg_120 | The shield does the same, so the origin sees 1 request, not 1,000,000.
+  Origin -> Shield : seg_120 | The segment returns and each layer caches it.
+  Edge -> Viewer : seg_120 | The edge answers the whole queue from its cache.
+  Encoder host -x> Ingest PoP : connection drops | An encoder host fails. The app reconnects with backoff, and the control plane assigns a new host and a new segment sequence.
+
+@@ event-collection
+flow:
+  App [client: app with SDK] -> Endpoint [gateway: validate and batch] : POST /v1/events, 20 | After 20 events or 30 seconds, the SDK sends one batch from its disk queue.
+  Endpoint -> Stream 1 [stream: Kinesis 80 shards] : 1 record, 300 events | 19 events are valid and 1 is dropped. The endpoint groups events, compresses them with zstd and writes one record.
+  Endpoint -> App : 200 OK | The SDK gets the answer after the stream write. Invalid events are listed in the answer.
+  Stream 1 -> Ingest worker [worker: geo and device] : record, zstd | The worker adds country=IN and device=Android, fixes the time, drops the IP, and writes a second stream.
+  Ingest worker -> Router [worker: per-type config] : export_completed | The router sends each event to the places that subscribed. All events go to the warehouse path.
+  Router -> Warehouse [lake: Iceberg tables] : streaming ingest | Rows are queryable in about 10 minutes. The table keeps one row per event_id.
+  Router -> Billing queue [queue: SQS for one service] : export_completed | A service that needs 2 or 3 event types gets its own queue.
+  Endpoint -x> Stream 1 : write throttled | If the stream is slow, the endpoint writes to an SQS overflow queue. No events are lost and the response time stays the same.
+  Endpoint ~> Overflow [queue: SQS overflow] : same record | A replay worker moves the records back to the stream when it recovers.
+
+@@ ad-attribution
+flow:
+  App [client: app and ad server] -> Touchpoints [topic: keyed by user_key] : click C9, Mon 10:00 | A user taps an ad. The click goes to Kafka with the user key.
+  Touchpoints -> Stream job [worker: Flink with state] : click C9 for U1 | The job checks consent and keeps the click in the state of user U1 for 7 days.
+  App -> Conversions [topic: orders] : order O55, 18 USD | Two days later U1 orders. The conversion arrives on its own topic.
+  Conversions -> Stream job : order O55 | The job checks that (A1, O55) is new, then reads the state. Click C9 is inside 7 days, so it is eligible.
+  Stream job -> Credits [lake: credits and Druid] : O55 to C9, version 1 | Last-click gives C9 the full credit. This row is provisional, and the budget feed gets +1 order.
+  Spark job [worker: hourly batch] -> Credits : O55 to C12, version 2 | The batch reruns O55 with a late click from device D2. C12 is closer in time, so the row is corrected.
+  Credits -> Reporting API [svc: provisional or final] : row status | Reports show if a number may still change.
+  * Credits: O55 to C12, version 3 final | After 3 days the final job writes version 3. Billing uses it.
+
+@@ realtime-graph
+flow:
+  Playback service [svc: owning service] -> Kafka [topic: member.playback] : event e91, profile P7 | A profile starts a title on a TV. The key is the profile, so its events stay in order.
+  Kafka -> Flink job [worker: one job per topic] : e91 | The job enriches the event and builds nodes for P7, T5 and D3, and the edges between them.
+  Flink job -> KV layer [svc: key-value abstraction] : upsert P7 / T5 | A 10-second window keeps only the last version of an edge. The write sets values, so a second write changes nothing.
+  KV layer -> Cassandra [db: nodes and edges] : 3 replicas, TTL 100 d | The write goes to 3 replicas and needs a quorum in the local region.
+  Support tool [client: support app] -> Query service [svc: breadth-first walk] : account A, 30 days | A support tool asks what account A watched.
+  Query service -> KV layer : read A, then P7 P8 | Level 1 reads profiles P7 and P8. Level 2 reads their titles T5 and T9. Each level runs in parallel.
+  Query service -> Support tool : P7 T5, P8 T9 | The answer takes about 40 ms.
+  * Flink job: restart from checkpoint | After a crash the job replays from its saved Kafka offset. Replays are safe, and an alert fires when lag passes 60 seconds.
+
+@@ multiregion-saas
+flow:
+  Browser [client: user in Berlin] -> Edge proxy [gateway: Cloudflare Worker] : GET /issues, token T9 | The request arrives at the nearest edge. The edge has no route for token T9 in its cache.
+  Edge proxy -> Global auth [svc: accounts and regions] : who is T9? | The auth service knows every account and the region of each workspace.
+  Global auth -> Edge proxy : W7, EU, signed, 5 min | Auth returns a signed route to the EU region. The edge caches it for a short time.
+  Edge proxy -> EU app [svc: app servers in EU] : GET /issues + X-Route | The edge forwards the request with the signature. The region trusts it.
+  EU app -> EU Postgres [db: workspace W7] : WHERE workspace_id=W7 | The app reads only its own regional database.
+  Edge proxy -> Browser : 200 issues | The answer returns by the same path. The data never left the EU.
+  Browser -> Edge proxy : GET /issues (again) | The next request finds the route in the cache, so the edge does not call the global service.
+  Global auth ~> EU app : task on pub/sub topic | Data flows one way. A region may call auth, but auth never calls a region. It sends tasks on a topic.
+  Edge proxy -x> Global auth : auth is down | Cached routes keep working. New sign-ins and new workspaces fail until auth returns.
+
+@@ live-comments
+flow:
+  Viewer [client: viewer app] -> Gateways [gateway: 220 x 70k connections] : SSE, cursor=88123 | A viewer connects to a gateway. The gateway subscribes to the stream channel in Redis pub/sub.
+  Poster [client: poster app] -> Comment API [svc: checks and filter] : POST goal! | The app shows the comment at once. The API checks the ban set, slow mode and the text.
+  Comment API -> Redis [cache: keys and pub/sub] : slow:s1:u7, TTL 5 s | A slow-mode key with a short TTL limits how often this user can post.
+  Comment API -> Kafka [topic: comments.raw] : goal!, seq 88123 | The comment is written to Kafka, and the API answers 202. All comments of one stream stay in order.
+  Kafka -> Aggregator [worker: sample and batch] : 5,000 in 250 ms | One aggregator task for the stream collects 250 ms of comments. The budget is 2 comments out.
+  Aggregator -> Redis : batch of 2 to stream:s1 | Sampling keeps 2 comments: one pinned and one random. One batch goes to the channel.
+  Aggregator ~> Comment store [db: wide-column store] : all 5,000 comments | The other 4,998 comments go only to the durable store.
+  Redis -> Gateways : batch to 220 gateways | Every gateway with viewers of s1 gets the batch once and encodes the frame once.
+  Gateways -> Viewer : frame, 8 comments max | Each gateway writes the same bytes to its 70,000 connections, one frame per second.
+  Redis -x> Gateways : subscription broken | Pub/sub keeps no messages, so a batch is lost. The next cursor shows the gap, and the client loads the recent list.

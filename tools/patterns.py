@@ -26,10 +26,15 @@ Catalog (content/patterns/catalog.txt):  @ id | Name | family | summary | ref ki
 import glob, os, re, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import arch
+WARN = []        # layout warnings from tools/arch.py (not errors)
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SHAPES = {"svc": "box", "service": "box", "box": "box", "client": "round", "user": "round", "round": "round",
           "db": "db", "store": "db", "cache": "db", "lake": "db", "log": "cell", "queue": "cell", "topic": "cell",
-          "cell": "cell", "note": "note", "circle": "circle", "worker": "box", "model": "circle"}
+          "cell": "cell", "note": "note", "circle": "circle", "worker": "box", "model": "circle",
+          # kinds used by the architecture diagrams (tools/arch.py); the old scene shape is the nearest one
+          "browser": "round", "phone": "round", "device": "round", "lb": "box", "gateway": "box", "cdn": "box", "proxy": "box",
+          "dns": "box", "job": "box", "agent": "circle", "stream": "cell", "search": "db", "index": "db", "ext": "round"}
 KEYS = ("kind", "when", "how", "used", "avoid", "flow", "ref")
 KEY_RE = re.compile(r"^(" + "|".join(KEYS) + r"):\s*(.*)$")
 REF_KINDS = {"paper", "book", "blog", "docs", "course", "video", "spec"}
@@ -64,9 +69,9 @@ def _node(tok, nodes, order, where, errs):
     if len(label) > MAX_LABEL: errs.append(f"{where} node name longer than {MAX_LABEL} characters: {label!r}")
     if shape and shape not in SHAPES: errs.append(f"{where} unknown shape [{shape}] (use {', '.join(sorted(SHAPES))})")
     if label not in nodes:
-        nodes[label] = dict(label=label, shape=SHAPES.get(shape or "svc", "box"), sub=sub); order.append(label)
+        nodes[label] = dict(label=label, shape=SHAPES.get(shape or "svc", "box"), kind=shape or "svc", sub=sub); order.append(label)
     else:
-        if shape: nodes[label]["shape"] = SHAPES.get(shape, "box")
+        if shape: nodes[label]["shape"] = SHAPES.get(shape, "box"); nodes[label]["kind"] = shape
         if sub: nodes[label]["sub"] = sub
     return label
 
@@ -243,6 +248,7 @@ def load(node_ids=None, catalog=None, files=None):
             if steps and len(order) >= 2:
                 k = len(pats.setdefault(cur["concept"], [])) + 1
                 cur["scene"] = compile_scene(cur["concept"], k, cur["title"], nodes, order, steps, w, errs)
+                cur["arch"] = arch.compile(nodes, order, steps, w, WARN)
             pats.setdefault(cur["concept"], []).append({k2: v for k2, v in cur.items() if k2 != "where"})
             cur, flow = None, []
         for ln, line in enumerate(open(f, encoding="utf-8"), 1):

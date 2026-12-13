@@ -1,0 +1,160 @@
+@@ flash-sale
+flow:
+  Shopper [client: phone app] -> CDN [cdn: sale page] : GET /sale page | The page has no user data and no stock count, so every shopper gets the same bytes from the edge.
+  Shopper -> Waiting room [svc: random rank] : join, get ticket | Shoppers who arrive 60 seconds before or after the start get a random rank, not the order of arrival.
+  Waiting room -> Shopper : signed purchase token | At the start time, an admission worker admits ranks at 5,000 per second and the shopper gets a token.
+  Shopper -> Buy API [svc: stateless] : POST reserve | The admitted shopper calls reserve. The API checks the token signature, the rate limit and the idempotency key.
+  Buy API -> Redis [cache: 20 buckets of 500] : Lua: take 1 unit | One script checks the bought set, picks a bucket and decrements it. Many buckets avoid one hot key.
+  Buy API -> Reservations [topic: reservation events] : reservation message | The API puts a message on the topic and answers 201 with a reservation id and a 10-minute expiry.
+  Reservations ~> Order consumer [worker: batches of 50] : reservation_id, qty | The consumer takes up to 50 messages for one database transaction.
+  Order consumer -> Database [db: stock and reservations] : INSERT + UPDATE sold | One transaction per batch updates the hot stock row 200 times per second, not 10,000. The CHECK sold <= total is the last guard.
+  Buy API -x> Shopper : sold out | When all buckets are empty, the API sets the soldout flag. After that almost no request reaches Redis.
+
+@@ online-auction
+flow:
+  Bidder [client: mobile app] -> Bid API [svc: behind load balancer] : POST /bids, bid_id | The API checks the session, the idempotency key and that the bidder is not the seller.
+  Bid API -> Item shard [db: item_state and bids] : one transaction | The shard that owns the item checks status and ends_at, applies the proxy rule and updates the row WHERE version = v.
+  Item shard -x> Bid API : 0 rows updated | Another bid changed the version first. The API reads the new state and tries again.
+  Bid API -> Bidder : 201 or outbid | The bidder learns at once if the new maximum is the leader or if the old leader stays.
+  Item shard ~> Bid events [topic: outbox relay] : price changed, outbid | The outbox rows are written in the same commit as the bid, so a bid never lacks an event.
+  Bid events ~> Live gateway [gateway: WebSocket or SSE] : new price | The gateway keeps only the latest price and sends at most two updates per second per item.
+  Live gateway ~> Watchers [client: browsers] : price, ends_at, server_now | Each update has ends_at and server_now, so the browser corrects its countdown.
+  Close workflow [worker: durable timer] -> Item shard : status = closing | At ends_at the workflow sets closing under the same version check. This blocks late bids.
+
+@@ brokerage-app
+flow:
+  App [client: mobile app] -> Order service [svc: owns account shard] : POST /orders, idem key | The customer taps Buy 10 AAPL (limit 190). The idempotency key makes a retry safe.
+  Order service -> Account DB [db: orders and holds] : check, hold, order, outbox | One transaction on the account shard checks the rules, holds the cash, writes the order and an outbox row.
+  Order service -> App : 201 order received | The customer sees "order received" in about 50 ms, before the order reaches any venue.
+  Account DB ~> Order router [svc: risk and FIX] : order accepted | A relay sends the outbox event on a queue partitioned by account_id. The router runs the second risk checks.
+  Order router -> Venue [ext: stock exchange] : FIX order, limit 190 | The router sends the order to a venue over FIX.
+  Venue ~> Ledger [db: fills and entries] : ExecID, 6 at 189.50 | The venue fills 6 shares. One transaction inserts the execution and posts the ledger entries.
+  Venue -x> Ledger : duplicate ExecID | A repeated report hits the UNIQUE key on exec_id, so the fill is not applied twice.
+
+@@ local-delivery
+flow:
+  App [client: customer app] -> API [svc: in-memory cell map] : lat and lon of address | The API turns the point into an H3 cell and reads a ranked list of warehouses. It picks the first open one with capacity.
+  API -> Catalog cache [cache: 30 s availability] : catalog for MFC 41 | Catalog pages and the in-stock state of each product come from cache. A stale answer costs one failed reservation.
+  App -> API : POST checkout | The customer pays for a cart with 3 lines. The Idempotency-Key makes a second send return the first order.
+  API -> Warehouse DB [db: shard of one MFC] : reserve lines by sku_id | One transaction reserves each line in sorted order, so every checkout locks rows in the same order and no deadlock occurs.
+  API -x> App : 409 missing lines | If one line fails, the whole transaction rolls back and the customer sees which lines are missing.
+  API -> Payment provider [ext: card hold] : authorize, order id key | After the commit, the API holds the amount on the card. The order id is the idempotency key.
+  Warehouse DB ~> Order queue [queue: by warehouse] : order placed | A relay publishes the outbox row, which was written in the same transaction as the order.
+  Order queue ~> Dispatcher [worker: assignment] : order packed | The dispatcher pairs ready orders with free drivers to cut total pickup and delivery time.
+  Dispatcher ~> Driver app [phone: driver] : offer, expires_at | The driver gets an offer that expires. After delivery the final amount is captured.
+
+@@ dating-app
+flow:
+  Ana [client: phone app] -> Swipe service [svc: stateless] : swipe right on Ben | The app sends the swipe with a client_id, so a retry is safe.
+  Swipe service -> Swipe store [db: key-value store] : write (Ana, Ben, like) | The service writes Ana's swipe first, with a quorum write. Write first, read second.
+  Swipe store -> Swipe service : reverse (Ben, Ana): none | Ben has not swiped yet, so there is no match. Ana sees the next card.
+  Swipe service -> Swipe store : Ben likes Ana | Later Ben likes Ana. His swipe is written first, then the service reads (Ana, Ben) and finds a like.
+  Swipe service -> Matches [db: key min and max id] : conditional insert | The match key comes from the two ids. The service also writes both user_matches rows.
+  Swipe service -x> Matches : insert fails, key exists | If both swipes happen in the same millisecond, both servers try. The second insert fails, so there is one match.
+  Swipe service ~> Match events [queue: match created] : match, Ana, Ben | The reply to Ben already says "It's a match". The queue carries the event to the fan-out consumer.
+  Match events ~> Match consumer [worker: fan-out to 2] : match event | The consumer handles only two users, so fan-out on write is cheap here.
+  Match consumer ~> Gateway [gateway: WebSocket], APNs and FCM [ext: push to phone] : match event | Ana gets a WebSocket event if online, or a push through APNs or FCM if offline.
+
+@@ online-judge
+flow:
+  Browser [client: contest page] -> API server [svc: limits and size] : POST submission | The API checks the user, the per-user limit and the source size. It answers 202 in about 20 ms.
+  API server -> Database [db: PostgreSQL] : row status QUEUED | The row is written first and the message second, so a repair job can re-send QUEUED rows older than 30 seconds.
+  API server -> Job queue [queue: priority queues] : {id, version, attempt} | The message holds only a pointer. There are four queues: run, contest, practice and rejudge.
+  Job queue ~> Judge worker [worker: pulls when free] : next job | A worker with a free slot pulls the next job. The message is invisible to others until a timeout.
+  Judge worker -> Sandbox [svc: no network] : compile, run each test | The worker compiles with 10 s CPU and 512 MB. Each test runs in a fresh sandbox with only that test's input.
+  Sandbox -> Judge worker : test 31: wrong answer | The worker stops at the first failing test and keeps the verdict.
+  Judge worker -> Database : UPDATE WHERE attempt=? | The worker posts the verdict with its attempt number. The row changes only if the attempt matches the latest dispatch.
+  Judge worker -x> Database : late result, attempt 1 | A slow worker finishes after a retry. Its result matches no row and is dropped, so the job counts once.
+
+@@ fitness-tracker
+flow:
+  Phone [phone: local SQLite] -> Upload API [svc: resumable upload] : PUT part, external_id | The user presses Finish. A background job uploads in parts with backoff, and external_id makes a retry safe.
+  Upload API -> Object store [store: raw file and streams] : multipart upload | The file goes to the object store. The upload can resume from the last part.
+  Upload API ~> Pipeline worker [worker: parse and clean] : object key via queue | Completing the upload puts a message on a queue. Workers parse the file, drop GPS spikes and compute distance.
+  Pipeline worker -> Database [db: summaries by athlete] : summary row | The unique key (athlete_id, external_id) stops a duplicate activity if the job runs twice.
+  + Pipeline worker -> Object store : stream blob
+  Pipeline worker ~> Events [topic: activity.created] : activity id | The pipeline publishes an event, so segment matching and the feed run apart from the first result.
+  Events ~> Segment matcher [worker: S2 cell index] : activity.created | The matcher finds the segments of the track by the cell of each start point. A re-run replaces old efforts.
+  Segment matcher -> Leaderboard [cache: top times per segment] : ZADD if better | Only a better time for the athlete changes the sorted set.
+  Pipeline worker -x> Dead letters [queue: failed tracks] : parser failed 3 times | The track goes to a dead-letter queue. The user sees "could not process" and can download the original.
+
+@@ news-aggregator
+flow:
+  Scheduler [worker: adaptive polling] -> Host queue [queue: one list per host] : new URL | The scheduler polls hot sources every 60 s and tail sources every 15 min. Canonical URLs are checked against a hash table.
+  Host queue -> Fetcher [worker: fetch and extract] : next ready host | The fetcher takes a host only when its token bucket allows it. The default is 1 request per second per host.
+  Fetcher -> Publisher [ext: news site] : GET with ETag | Conditional requests save work. The page is then parsed, and menus and ads are removed.
+  Publisher -x> Fetcher : 503 or timeout | The host queue backs off with exponential delay. Other hosts continue.
+  Fetcher -> Article store [db: articles] : title, text, entities | The extractor writes the article with its title, text, publish time and entities.
+  Fetcher ~> Extracted events [topic: article.extracted] : article id, version | The event carries a version, so a replay or an out-of-order event is safe.
+  Extracted events ~> Cluster worker [worker: MinHash and LSH] : article.extracted | The worker finds near duplicates with MinHash. It then joins an open cluster of the last 48 hours or starts one.
+  Cluster worker -> Search index [search: hourly segment] : cluster fields | The indexer adds the article to the current hourly segment of the index, with the cluster size and sources.
+
+@@ price-tracker
+flow:
+  Collector [worker: shop token bucket] -> Shop [ext: retailer site] : GET product 7 page | The collector fetches at the rate the shop allows. It does not decide if the price is a real change.
+  Collector -> Price service [svc: detects change] : product 7, 49.99 | The collector sends an observation. The last known price is 59.99, so the price service sees a change.
+  Price service -> Prices DB [db: price and history] : price and history, one tx | The new price and the history point commit in one transaction, so they never differ.
+  Price service ~> Confirm workflow [worker: second collector] : drop over 50 percent | A fall of more than 50 percent, a zero price or a new currency is not published. The workflow waits 2 minutes and checks again.
+  Prices DB ~> price.changed [topic: CDC stream] : committed row | A CDC connector reads the database log and publishes each change in order per product. No dual write.
+  price.changed ~> Matcher [worker: builds pages] : watches target >= 49.99 | The matcher range-scans the watches and finds 3,200 hits. It splits them into pages that can be retried alone.
+  Matcher ~> Notifier [worker: push and email] : page of 1,000 users | Each page is one job. The worker inserts an alert row for each user and then sends push or email.
+  * Notifier: skips existing alerts | A crashed worker's page is delivered again. The alert_id is a hash, so existing rows are skipped and no user gets two messages.
+
+@@ online-chess
+flow:
+  Player [client: chess app] -> Gateway [gateway: WebSocket] : move e2e4, ply 23 | White sends a move over its socket. The gateway reads the game owner from a table in memory.
+  Gateway -> Game server [svc: owns game by lease] : forward move | The owner checks the turn, the ply and the legality of the move, then charges the clock.
+  Game server -> Redis [cache: moves and clock] : RPUSH move, clock | The move is appended to Redis first. Only after Redis confirms does anyone hear about it.
+  Game server -> Gateway : move and clock | The server sends the move to the opponent, to spectators and back to the mover. The gateways deliver it to the sockets.
+  Game server ~> Lease store [db: etcd leases] : renew, 5 s expiry | The owner renews its lease every second. If it stops, another node takes the game and rebuilds it from Redis.
+  Game server -x> Redis : old fencing token | After a failover, a stale owner still writes. The Redis script rejects the old token, so two servers never write one game.
+  Game server ~> Game events [queue: game finished] : result | At the end the server decides the result and emits one event, keyed by game id.
+  Game events ~> Rating worker [worker: ratings and PGN] : game finished | The worker records processed ids, so a rating changes once even if the event arrives twice.
+  Rating worker -> Ratings DB [db: ratings and games] : new ratings, PGN | The worker writes the new ratings and the PGN of the finished game to the durable store.
+
+@@ harmful-content
+flow:
+  Uploader [client: user app] -> Upload service [svc: checks each post] : POST meme | A user uploads a meme. The service checks every item in the upload path.
+  Upload service -> Hash store [cache: known bad hashes] : perceptual hash lookup | Layer 0 compares a perceptual hash with lists of known violating media. This meme has no known match.
+  Upload service -> Encoder [model: image and text] : image + OCR text | One encoder makes one embedding. Each class head scores it: hate 0.55, violence 0.02, nudity 0.01.
+  Encoder -> ANN index [search: confirmed-bad memes] : nearest embeddings | The search finds 3 confirmed-bad memes within a small distance. This pushes the risk up.
+  Encoder -> Heavy model [model: joint transformer] : score in grey band | A score between 0.2 and 0.9 goes to the heavy model. It runs on about 3 percent of images.
+  Heavy model -> Decision log [db: decisions and versions] : remove, model version | The post is removed. The decision is logged with the model version, so a bad release can be found and undone.
+  Heavy model ~> Review queue [queue: sorted by harm] : P x severity x views | Items in the middle band wait for people. The queue puts the post with the highest expected harm first.
+  Review queue ~> Reviewers [user: human review] : next item | Reviewers see media blurred by default. Their labels go back to training data.
+  Upload service -x> Encoder : timeout after 250 ms | If the model service is down, the post goes through (fail open). The hash check is a separate service and still runs.
+
+@@ video-recs
+flow:
+  App [client: phone app] -> Rec API [svc: recommendation] : GET recommendations | The API builds the context: surface, device, time and current video.
+  Rec API -> Feature store [db: user and video features] : read user features | One key-value read loads the user history embedding and counters.
+  Rec API -> ANN index [search: two-tower retrieval] : user embedding | The user tower makes one embedding. The index returns close videos in about 1 ms.
+  Rec API -> Ranker [model: light then heavy] : about 1000 candidates | The light ranker scores about 1,000 candidates and the heavy ranker scores 200.
+  Ranker -> Rec API : ranked page | A re-ranker applies rules the model cannot learn, such as at most 2 videos per channel.
+  Feature store -x> Rec API : timeout over 10 ms | The ranker uses cached values or global averages, and the log marks the request as degraded.
+  App ~> Event log [log: Kafka events] : impression, outcome | The app logs each impression and each outcome, such as watch fraction or like.
+  Event log ~> Training job [worker: daily] : impressions + outcomes | The job builds labels and trains the retrieval and ranking models every day.
+  Training job ~> Model registry [store: tower + index bundle] : bundle version | The tower and the index are published as one versioned bundle, because they must come from the same run.
+
+@@ bot-detection
+flow:
+  Signup client [client: app or browser] -> Gateway [gateway: rate limits] : POST /signup | Token buckets per IP, device and phone number remove the crude 80 percent of traffic before any model runs.
+  Gateway -> Risk service [svc: real-time scorer] : request features | For a signup, the risk service gathers features, runs the model and must answer in under 100 ms.
+  Risk service -> Feature store [db: online key-value] : read account, device, IP | It reads counters, the graph cluster id and the graph embedding. Request data adds IP type and form-fill time.
+  Risk service -> Gateway : allow, challenge or block | A low score gets light friction, a medium one a challenge, and only a very high one a block.
+  Risk service ~> Event stream [stream: Kafka events] : signup event | Every sensitive event goes to Kafka for the stream job.
+  Event stream ~> Stream job [worker: Flink windows] : events by account | The job counts actions per minute, distinct targets and the entropy of gaps between events. Scripts are regular, humans are not.
+  Stream job -> Feature store : window features | The same code writes the online and the offline store, so training and serving use one definition.
+  Graph job [worker: nightly batch] -> Feature store : cluster id, embedding | A nightly job finds rings of accounts. A real account next to flagged accounts gets a high risk.
+  Feature store -x> Risk service : store down | The scorer uses only request-level features, flags the decision as degraded and tightens signup limits.
+
+@@ nearby-friends
+flow:
+  Phone [phone: sends every 30 s] -> Connection server [svc: WebSocket and state] : location, lat lon, seq | The server checks the user's settings in memory. The phone sends nothing if it moved less than 50 metres.
+  Connection server -> Location cache [cache: latest location] : SET loc:user, 10 min | The latest location has a 10-minute expiry, so a user who goes quiet disappears by itself.
+  Connection server -> Pub/sub [topic: channel per user] : publish pos:user | Each user has one channel on one node of a ring of 200 nodes, chosen by consistent hashing.
+  Pub/sub ~> Friend's server [svc: subscribed to channel] : position update | Every connection server with a connected friend gets the update. It checks the distance with the haversine formula.
+  Friend's server -> Location cache : batch read friends | On connect, the server reads about 100 friends' last locations in one batch and sends a first snapshot.
+  Friend's server -> Friend phone [phone: friend B] : friend A, about 2 miles | The server sends a distance bucket, never the coordinates. Updates to one friend are limited to one per 30 seconds.
+  Pub/sub -x> Friend's server : pub/sub node crashed | The channels on that node lose their subscribers. About 0.5 percent of users miss an update for 5 to 10 seconds.
+  * Location cache: entry expired | Friends not updated for 10 minutes disappear, and a timer sends a friend_gone frame.

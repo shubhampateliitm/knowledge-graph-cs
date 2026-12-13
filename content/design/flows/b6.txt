@@ -1,0 +1,160 @@
+@@ translate
+flow:
+  Client [client: app] -> API [gateway: translate API] : POST /translate | A client sends text with a source and a target language to the translate API.
+  API -> Cache [cache: translation cache] : key = hash of text | The API first looks for the same text in the cache. A hit returns at once and no GPU is used.
+  API -> Student [model: student 270M] : batch of up to 64 | On a miss, segments of similar length wait in a queue and go to a GPU replica in one batch.
+  Student -> QE [model: quality estimator] : source + translation | A small model scores each translation without a reference text.
+  * QE: score below threshold | The segment is not good enough. The router will not return the student output as it is.
+  QE ~> LLM [model: LLM path] : segment + glossary | The segment goes to a separate large-model fleet, with the glossary and the two previous sentences.
+  API ~> Logs [log: no text stored] : model, pair, latency | Every request logs the model version, the language pair and the latency, but never the text.
+
+@@ image-captioning
+flow:
+  App [client: photo app] -> Upload service [svc: verify + renditions] : upload photo | The app uploads the photo. The service checks it and makes the 640 pixel rendition.
+  Upload service -> Object store [store: original + 640 px] : write renditions | Both files are saved. The caption job will read the small rendition, because decoding it takes 4 ms, not 60 ms.
+  Upload service -> Queue [queue: image created] : image created id 9917 | The upload does not wait for the caption. An event goes to the queue.
+  Queue -> Worker [worker: caption worker] : image created | A worker takes the event and computes the SHA-256 of the image.
+  Worker -> Cache [cache: caption cache] : a41f, en, short | The worker looks up the key (content_hash, lang, kind). A hit ends the job.
+  Worker -> Captioner [model: ViT-L + 1B decoder] : batch of 64 images | On a miss the image waits for a batch. The encoder makes 32 visual tokens and the decoder writes the caption.
+  Captioner -> Caption table [db: caption by hash] : score 0.31 | The post-filter checks the image-text score and safety. A good caption is stored with its content hash. A "caption ready" event then updates search and alt text.
+  * Captioner: greedy, short only | If the queue age passes 60 seconds, the system uses greedy decoding for short captions only, which is 2 times faster.
+
+@@ face-generation
+flow:
+  Customer [client: customer app] -> API [gateway: faces API] : 3 faces, 25-35, smiling | A customer asks for 3 faces with an age range, a smile and balanced skin tones.
+  API -> Catalog [db: face catalog] : 2 unserved faces | The API takes two matching faces that this customer has not received before.
+  API -> Generator [model: StyleGAN2 on GPU] : seed + smile direction | For the third face, the GPU service moves the vector w along the smile direction and renders 1024 px.
+  Generator -> Identity filter [model: face embedding] : 512-number embedding | A face-recognition network turns the new face into an embedding.
+  Identity filter -> Training embeddings [store: training faces] : nearest match, under 1 ms | A matrix product on the GPU finds the closest training face. If it is too close, the face is rejected.
+  Identity filter -> Face store [store: images + C2PA] : watermark + manifest | A passing face gets an invisible watermark and a signed C2PA manifest, and is saved.
+  API -> Customer : 3 signed URLs | The API signs a URL for each face and returns all three.
+  * Identity filter: unavailable, fail closed | If the filter is down, on-demand images are not delivered. One bad face costs more than a short outage.
+
+@@ hires-image-synthesis
+flow:
+  User [client: app] -> API [gateway: image API] : prompt "a red fox in snow" | The API checks the prompt with a fast text classifier and rejects disallowed prompts.
+  API -> Queue [queue: fast tier 1024 px] : job | The job goes into the queue for its tier and size, so the scheduler can batch jobs of the same shape.
+  Queue -> Worker [model: DiT on GPU] : job + seed 41 | A worker that already has the model loaded takes the job and makes random noise from the seed.
+  Worker -> Prompt cache [cache: text encoder output] : prompt_hash | The text encoders turn the prompt into token vectors. A cache keeps the result for popular prompts.
+  * Worker: step 4 of 4 | The denoiser has run 4 times. The fox, the fur and the shadows are clear.
+  Worker -> Image store [store: images] : 1024 x 1024, watermark | The VAE decodes the latent to pixels. The safety check passes, and the image is stored.
+  API -> User : job done + image URL | The user receives the image about 0.4 seconds after the request.
+  API -x> User : 429 + retry hint | At peak the queue is bounded. A full queue answers 429 with a retry hint and does not grow without limit.
+
+@@ personalized-headshots
+flow:
+  Customer [client: web app] -> API [gateway: orders API] : POST order | The API creates the order and gives signed upload URLs.
+  Customer -> Store [store: photos and results] : PUT 15 selfies | The customer uploads the selfies straight to object storage, under a prefix for this order.
+  API -> Workflow [svc: workflow engine] : start order | A workflow engine runs the stages. Each step has a timeout, retries and a stored result.
+  Workflow -> Validator [worker: CPU validator] : detect + cluster faces | The worker checks one face per photo and that all faces are one person. Bad photos are sent back early.
+  Workflow -> Trainer [model: GPU LoRA rank 16] : 1,200 steps | A GPU worker trains a LoRA adapter on the base model and saves a checkpoint every 200 steps.
+  * Trainer: resumed from checkpoint | A spot instance was reclaimed. The workflow restarts on another worker from the last checkpoint.
+  Trainer -> Ranker [model: 4 scoring models] : 120 candidates | The adapter makes 120 images. Models score identity, artifacts, look and prompt match.
+  Ranker -> Store : top 40 images | Weak images are dropped and near-duplicates are removed. The best 40 go to the gallery.
+  Workflow ~> Store : delete inputs at 7 days | Timers delete the inputs after 7 days and the adapter after 30 days.
+
+@@ text-to-video
+flow:
+  Client [client: web app] -> API [gateway: video API] : prompt "a dog on a beach" | The API checks the prompt with a fast text classifier.
+  API -> Rewriter [model: LLM prompt rewriter] : expand to long caption | The short prompt becomes a detailed caption, which matches the long captions used in training. It takes 1.5 s.
+  Rewriter -> Queue [queue: job queue] : job 7731 | The job waits for a node with 8 free GPUs in one NVLink domain. All 8 GPUs or none.
+  Queue -> Node [model: 8 GPUs node 42] : spec + seed | The node splits the noise latent over 8 GPUs and runs 50 denoising steps.
+  Node -> Checkpoints [store: local latent storage] : latent every 10 steps | Every 10 steps the node saves the latent. A failure then costs at most 10 steps.
+  * Node: GPU5 failed, resume at step 20 | The controller marks the node bad. A new node resumes from the last latent checkpoint.
+  Node -> Video store [store: MP4 + preview] : H.264, 3 MB | The VAE decodes the frames. A safety check samples 15 frames, and a watermark and C2PA manifest are added.
+  API -> Client : webhook video.done | The client is told that the video is ready. It plays the preview first.
+
+@@ mobile-news-feed
+flow:
+  Phone [phone: news app] -> Local DB [db: SQLite feed] : read latest feed | The screen shows yesterday's feed in about 200 ms. The user never sees a spinner.
+  Phone -> Gateway [gateway: API gateway] : GET /v1/feed + ETag | In parallel the app asks for a new feed. A 304 answer costs only about 300 bytes.
+  Gateway -> Feed service [svc: feed service] : GET /v1/feed | The gateway forwards the request to the feed service.
+  Feed service -> Feed store [db: 200 ranked ids] : read list for user | The service reads the user's ranked article ids and makes a snapshot.
+  Gateway -> Phone : 200, snapshot f42 | The response carries 20 new items, about 6 KB.
+  Phone -> Local DB : write f42 | The app writes the items in one transaction. The UI sees the change and shows a "new stories" pill, but the list does not move.
+  Phone -> CDN [cdn: image CDN] : GET image, 960 variant | Thumbnails come from the memory cache, the disk cache or the CDN. A 360 point view on a 3x screen asks for 960.
+  Phone -x> Gateway : POST /events, timeout | The app sends events in a batch from its outbox. On a timeout the events stay in the outbox and the app retries.
+  Gateway ~> Events [log: Kafka] : event batch b77 | A later retry succeeds. The events go to a log for ranking and analytics.
+
+@@ mobile-chat
+flow:
+  Alice [phone: Alice's app] -> Local DB [db: SQLite + outbox] : insert pending row | One transaction saves the message as pending and adds an outbox row. The UI shows it at once with a clock.
+  Alice -> Gateway [gateway: WebSocket gateway] : frame + client id | The outbox worker sends the message over the open WebSocket.
+  Gateway -> Shard [svc: conversation shard] : next seq | One shard owns the conversation. It checks the dedupe table, then gives the next seq by a local increment.
+  Shard -> Messages [db: messages by conversation] : write seq 1842 | The write must reach a quorum before the sender gets an ack.
+  Gateway -> Alice : ack seq 1842 | The ack carries the real seq. Alice's app marks the message as sent and clears the outbox.
+  Shard ~> Push [ext: APNs / FCM] : wake-up push | Bob has no socket, so the server sends a small push. It only wakes the app.
+  Push ~> Bob [phone: Bob's app] : wake-up | Bob's app starts and has no need to read the message from the push.
+  Bob -> Messages : GET /v1/sync?cursor=1841 | Bob sends his cursor and gets message 1842. He acks it, and Alice sees two ticks.
+  Alice -x> Gateway : frame, no ack | If the socket drops, the row stays in the outbox. The retry uses the same client id, so the dedupe table stops a duplicate.
+
+@@ mobile-trading
+flow:
+  Phone [phone: trading app] -> Local DB [db: SQLite orders] : intent 6f1c, submitting | The phone makes a client_order_id and saves the order as "submitting" before it sends anything.
+  Phone -> Gateway [gateway: API gateway] : POST /v1/orders, key 6f1c | The request carries an Idempotency-Key. The gateway checks the access token.
+  Gateway -> Order service [svc: order service] : create order 6f1c | The service checks that the key is new.
+  Order service -> Orders DB [db: orders + buying power] : insert order + cash hold | One transaction inserts the order and reduces buying power. The order is pending_new.
+  Gateway -x> Phone : reply lost | The server committed the order, but the reply is lost. The phone shows "checking order status".
+  Phone -> Gateway : POST again, key 6f1c | The phone repeats the request with the same key.
+  Gateway -> Phone : first order returned | The unique key on (account_id, client_order_id) finds the first row. Nothing new is created.
+  Order service ~> Exchange [ext: exchange via FIX] : new order | A worker sends the order to the exchange with a unique id, so a resend is rejected as a duplicate.
+  * Orders DB: order o_77 filled, v=4 | The exchange fills the order. The state moves forward only, and the event reaches the phone by version.
+
+@@ pagination-library
+flow:
+  List screen [client: list adapter] -> Loader [worker: page loader] : itemAt(75) | The adapter binds row 75 of 90. The distance to the end is 15, below the prefetch distance of 20.
+  Loader -> Feed API [svc: feed server] : GET /feed?cursor=tail | The append state is Idle, so the loader starts one load with the tail cursor. More binds join this request.
+  Feed API -> Loader : page P5 | The page arrives on a background thread.
+  Loader -> Local DB [db: item + remote_key] : write in one transaction | The page and its next cursor are saved together, so paging continues after a restart.
+  Loader -> Window [cache: pages P2 to P5] : append P5 | The loader drops duplicates by item id, then adds the page to the window.
+  * Window: P2 dropped | The window is above 300 items. The page farthest from the viewport is dropped.
+  Loader -x> Feed API : 503 or timeout | A failed load puts that direction in Error. The loader retries after 1 s, 2 s and 4 s, then stops after 3 attempts.
+
+@@ mobile-hotel-booking
+flow:
+  Phone [phone: hotel app] -> Gateway [gateway: API gateway] : POST /v1/bookings, key K1 | The app made the idempotency key when the checkout screen opened. It sends the payment token with it.
+  Gateway -> Booking [svc: booking saga] : quote + price check | Step 1 checks that the quote is still valid and the price matches.
+  Booking -> Inventory [db: room_night by property] : hold all nights | One transaction holds every night. Held rises only if capacity allows. The booking is "held" for 10 minutes.
+  * Inventory: last room, held = 1 | A second buyer for the same night fails the condition. The last room is not sold twice.
+  Booking -> Payment [ext: payment provider] : authorize, ref B1 | The saga authorizes the card with our reference, so a repeat does not charge twice.
+  Booking -> Supplier [ext: hotel supplier] : confirm room | The supplier confirms the room. The booking becomes confirmed.
+  Gateway -x> Phone : reply lost | The booking is confirmed, but the reply never reaches the phone. The app does not assume failure.
+  Phone -> Gateway : POST again, key K1 | The app repeats the request with the same key.
+  Gateway -> Phone : B1 confirmed | The unique index on (user_id, idem_key) finds the first booking. The user has one charge.
+
+@@ mobile-drive
+flow:
+  Phone [phone: drive app] -> Metadata [svc: metadata API] : commit h1 h2 h3 | The app splits a 9 MB photo into 3 blocks and sends their hashes. The server already has h2.
+  Metadata -> Phone : 409, missing h1 h3 | The server lists the blocks it needs. Only those are sent.
+  Phone -> Block store [store: blocks by hash] : PUT B1 (presigned) | The phone sends the 4 MB block straight to the object store.
+  Phone -x> Block store : PUT block B3, link drops | The network drops. Uploaded blocks stay in the store, and the queue table keeps the state.
+  Phone -> Block store : PUT block B3, retry | Later the app asks for URLs again and sends only the missing block h3.
+  Phone -> Metadata : POST /files/commit, again | All blocks exist now, so the commit succeeds.
+  Metadata -> Journal [db: metadata + journal] : append journal 8115 | One row append gives the file revision 12. The journal id is the sync cursor.
+  Metadata ~> Push [ext: APNs / FCM] : silent push | A phone cannot hold a connection in the background, so the server sends a silent push to the other devices.
+  Push ~> Tablet [phone: tablet app] : wake up | The tablet wakes and starts a sync.
+  Tablet -> Journal : GET /changes?cursor=8114 | The tablet asks for rows above its cursor, finds IMG_1 and updates its local database.
+
+@@ mobile-video
+flow:
+  Phone [phone: video app] -> Playback API [gateway: playback API] : play title + codec list | The app sends the codecs the device can decode. The API returns a manifest and a ranked list of CDN hosts.
+  + Phone -> License [svc: license server] : license request
+  Phone -> Edge [cdn: CDN edge] : GET seg_00001 at 730k | The player starts with a low rendition, because a fast first frame matters more than quality.
+  Edge -> Shield [cdn: shield cache] : miss | The edge does not have the segment. It asks the regional shield cache.
+  Shield -> Origin [store: media origin] : one request per segment | The shield merges duplicate requests, so the origin sees one request per segment per region.
+  * Phone: up-switch to 2000k | The buffer passes 20 s and the throughput estimate is 3.2 Mbit/s, so the player moves to a higher rendition.
+  * Phone: down-switch to 365k | Throughput falls to 0.6 Mbit/s and the buffer is below 8 s. The player drops to a low rendition and keeps playing.
+  Phone -x> Edge : 3 failures in a row | A CDN host fails or is slow. The player counts errors for each host.
+  Phone -> Next CDN [cdn: next host in list] : GET next segments | The player moves to the next host in the list, with no restart.
+
+@@ url-shortener
+flow:
+  User [client: browser] -> DNS [dns: geo DNS 60 s TTL] : sho.rt | Geo DNS returns the address of the nearest region. A broken region can be left in about a minute.
+  User -> Load balancer [lb: L7 with TLS] : GET /aZ3kQ9x | The load balancer ends TLS and picks one stateless redirect server.
+  Load balancer -> Redirect [svc: redirect server] : GET /aZ3kQ9x | The server checks its in-process LRU first. The hottest links need no network call.
+  Redirect -> Redis [cache: Redis cluster] : GET aZ3kQ9x | The in-process cache missed, so the server asks Redis. A hit costs about 0.5 ms.
+  Redirect -> Links DB [db: links by code] : quorum read, 2 of 3 | Redis missed too. The server reads 2 of 3 replicas, which costs 2 to 5 ms.
+  Redirect -> Redis : SET aZ3kQ9x | The server fills Redis and its own LRU for the next click.
+  Redirect -> User : 302 Location: long URL | The server checks status and expiry, then answers 302. Later, the next click sees a disabled link.
+  Redirect ~> Kafka [log: click events] : code, time, country | The click goes to a memory buffer, then to Kafka in batches. If Kafka is down, redirects do not wait.
+  Redirect -x> User : 503 Retry-After | If the cache tier is lost, the servers shed load for cold codes with a 503 and keep the database safe.

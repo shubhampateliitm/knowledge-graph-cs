@@ -1,0 +1,182 @@
+@@ typeahead
+flow:
+  Browser [client: debounce 100 ms] -> CDN edge [cdn: short prefixes] : GET /v1/suggest?q=new y | After 100 ms without typing, the browser sends the prefix. The CDN answers common short prefixes from its cache.
+  CDN edge -> Suggestion service [svc: LRU cache + trie] : miss, q=new y | A prefix that is not in the CDN cache goes to the service, which first checks its own LRU cache.
+  Suggestion service -> Trie index [store: FST in memory] : walk n, e, w, space, y | The service follows one edge per character and reads the precomputed top 10 at that node. No sorting is needed.
+  Suggestion service -> Trending overlay [cache: list per prefix] : trend for prefix | It merges the short-term trending list for the same prefix, then filters and scores the result in under 1 ms.
+  Suggestion service -> CDN edge : top 10, max-age=60 | The merged list goes back to the CDN, which keeps it for 60 seconds for the next user.
+  CDN edge -> Browser : 10 suggestions | The browser shows the list. It drops any answer that no longer matches the text box.
+  Suggestion service ~> Query log [stream: Kafka] : query, clicked | Every query and click is written to Kafka in a fire-and-forget way, for ranking and trends.
+  Query log ~> Flink job [worker: sliding window] : live query stream | Flink counts queries in 15-minute windows, with a count-min sketch, and finds queries far above their normal rate.
+  Flink job ~> Trending overlay : top trending, TTL | Every minute the top few thousand trending queries are pushed to all serving nodes, each with a time to live.
+  Spark build [worker: hourly or daily] ~> Trie index : new index file | Spark counts the logs and builds a new trie. Nodes load it in the background and switch with one pointer change.
+  * Trie index: rolled back | If a bad build gets through the checks and the canary, one pointer change brings back the previous version, which every node still holds.
+
+@@ search-engine
+flow:
+  Client [client: search app] -> API gateway [gateway: rate limit] : GET /v1/search/posts | A user searches "coffee bangalore" with sort=latest.
+  API gateway -> Front end [svc: blender] : parse, expand query | The front end parses the query and loads the viewer's blocked and muted lists. Visibility is applied at query time.
+  Front end -> Tier 0 shards [search: last 24 hours] : query, deadline 80 ms | The front end sends the query in parallel to one replica of each shard that can hold an answer.
+  + Front end -> Tier 1 shards [search: sealed 7 days] : same query
+  Tier 0 shards -> Front end : 100 ids + scores | Each shard intersects the posting lists, skips deleted posts, and scores from doc values. For Latest it stops at 100 matches.
+  Front end -> Posts cache [cache: post text] : hydrate top 20 | The front end merges shard results, removes posts the viewer may not see, and loads the text of the best 20.
+  Front end -> Client : 20 posts + cursor | The cursor holds the last score and post id for the next page.
+  Posts service [svc: publishes posts] ~> Post events [stream: Kafka post.created] : post created | A new post is stored and an event is written to Kafka.
+  Post events ~> Indexer [worker: analyzer] : consume event | The indexer normalises, tokenizes and lower-cases the text, then picks the target shard.
+  Indexer ~> Tier 0 shards : tokens | One writer thread appends to the segment. Readers see the post when the max doc counter moves, within 10 seconds at p99.
+  Tier 1 shards -x> Front end : timeout, partial: true | If every replica of a shard group is down, the front end returns the other shards with partial: true. A partial answer is better than none.
+
+@@ video-streaming
+flow:
+  Player [client: app or CTV] -> CDN edge [cdn: ISP cache] : GET manifest | After the metadata call, the player gets the HLS or DASH manifest from a CDN edge cache.
+  CDN edge -> Origin shield [cdn: collapses misses] : segment 1 (miss) | On a miss the edge asks the regional cache and then the shield. Misses for the same segment become one request.
+  Origin shield -> Segment store [store: CMAF files] : one request per segment | Only the shield reaches the store, so even a very popular new release loads the origin once per segment.
+  CDN edge -> Player : segment 1, low rendition | The player starts with a conservative rendition such as 720p and measures the download speed.
+  Player -> CDN edge : GET next segment | The player picks a rendition for each segment. With more than 20 seconds buffered it moves up, below 8 seconds it moves down.
+  Creator app [client: upload] ~> Original store [store: raw uploads] : chunks, signed URL | Chunks go straight to object storage, so app servers never carry the bytes. A lost connection resumes at the last chunk.
+  Original store ~> Upload events [stream: Kafka] : video.uploaded | When the upload is complete, an event starts the pipeline.
+  Upload events ~> Workflow engine [worker: DAG scheduler] : video.uploaded | The engine runs inspection, splits the video at keyframes into 30-second chunks, then schedules the transcode tasks.
+  Workflow engine ~> Transcoders [worker: chunk x rendition] : 160 tasks | A 10-minute video has 20 chunks and 8 renditions. They run in parallel, so it finishes in about 1 to 2 minutes.
+  Transcoders ~> Segment store : CMAF per rendition | Each rendition is packaged once and served as HLS and DASH, with common encryption for DRM.
+  Transcoders -x> Workflow engine : lease expired | A dead worker lets its lease expire. The engine runs the task again elsewhere, and the same output path means partial files are overwritten.
+
+@@ file-sync
+flow:
+  Client [client: desktop app] -> Metadata server [svc: namespace shard] : commit: block list | After 2 quiet seconds, the client splits the file into 4 MB blocks, hashes each with SHA-256, and sends the list.
+  Metadata server -> Client : need_blocks | The server checks the hashes in the block index and answers with the ones it does not have.
+  Client -> Block servers [store: blocks by SHA-256] : PUT missing blocks | Only new blocks are uploaded, 4 to 8 in parallel. Each block is verified by hash and made durable before the answer.
+  Client -> Metadata server : commit, parent_rev = head | The client repeats the commit. The server accepts it only if parent_rev is still the head revision of that path.
+  Metadata server -> Journal [db: ordered per namespace] : append row, next cursor | One transaction on the namespace shard appends the change, so every device sees the same order.
+  Metadata server ~> Notification servers [svc: long-lived links] : namespace N at cursor C | The notification servers push a tiny "check now" hint to every connected client of that namespace.
+  Notification servers ~> Second device [client: desktop app] : check now | The hint is only a signal. If it is lost, the device still learns the change by polling every 60 seconds.
+  Second device -> Journal : list_changes from cursor | The device reads the changes in order, starting from the cursor it has already seen.
+  Second device -> Block servers : GET new blocks | It writes a temporary file and renames it in place. The rename is atomic on a local file system.
+  Metadata server -x> Client : commit rejected, stale | A device that was offline edited a file that changed elsewhere. It renames its copy to "conflicted copy" and commits it as a new file.
+
+@@ collab-editing
+flow:
+  Alice [client: editor] -> Router [gateway: lease table] : open document | All editors of a document reach the same owner. The router finds it in the lease table or picks one by consistent hashing on doc_id.
+  Router -> Owner server [svc: document in memory] : route to owner | The owner loads the latest snapshot, replays the log after it, and keeps the document in memory.
+  Alice -> Owner server : insert at 3, base rev | Alice's editor applies the edit at once. It sends the operation with the last server revision it knows.
+  Bob [client: editor] -> Owner server : delete at 0, base rev | Bob sends a concurrent edit based on the same revision, so the owner must transform one against the other.
+  Owner server -> Op log [log: durable quorum write] : append next revision | The owner transforms the operation and gives it the next revision number. It writes in batches of up to 50 ms.
+  Owner server -> Alice : ack, revision | The ack comes only after the durable write, so no acknowledged edit is lost.
+  + Owner server -> Bob : transformed op
+  Op log ~> Snapshots [store: snapshots] : snapshot, trim log | A background process makes snapshots and trims or archives old log segments.
+  Old owner [svc: lost its lease] -x> Op log : append rev 100 | After a pause, an old owner still writes. The log accepts a write only for the expected revision with the newest fencing token, so it fails.
+
+@@ ride-sharing
+flow:
+  Rider app [phone: confirms quote] -> Trip service [svc: trip state] : POST /trips + key | The rider confirms the quote. The key makes a repeated request create only one trip.
+  Trip service -> Trip database [db: trips] : INSERT state=requested | The trip is written once, in state requested. Only a few moments of a trip write to the database.
+  Trip service -> Dispatch shard [svc: in-memory cell index] : find driver near pickup | The shard checks the pickup cell and its neighbour rings until about 20 drivers or 5 km. Routing gives road ETAs.
+  Dispatch shard -> Driver app [phone: 15 s offer] : offer trip | The shard reserves the driver with a compare-and-set, available to offered. The offer times out after 15 seconds.
+  Driver app -> Dispatch shard : accept | The driver accepts. The shard confirms the reservation.
+  Dispatch shard -> Trip service : driver assigned | The shard tells the trip service which driver took the trip.
+  * Trip database: state assigned | The trip row moves from requested to assigned in a database transaction.
+  Driver app ~> Dispatch shard : location update | The shard moves the driver between cells in memory. The write path does not touch a database.
+  Trip service ~> Trip events [stream: Kafka] : trip.completed | When the trip ends, the fare is computed. The state and an outbox row are written in one transaction, and a relay publishes the event.
+  Trip events ~> Payment service [svc: charges and payouts] : trip.completed | The payment service consumes the event and charges the rider with an idempotency key equal to the trip id.
+  Payment service -x> Card provider [ext: payment provider] : charge fails | The trip is already complete. The payment is retried with backoff for hours, and the rider is charged once.
+
+@@ proximity
+flow:
+  Client [client: mobile app] -> API gateway [gateway: routes search] : GET search near me | The client sends its location and a radius to the API gateway.
+  API gateway -> Search service [svc: snaps to a cell] : lat, lon, radius | The service snaps the location to a cell, picks the cell precision from the radius, and checks the result cache.
+  Search service -> Result cache [cache: lists per query] : lookup | A hit returns the cached list. Results are cached for a few minutes, so page 2 matches page 1.
+  Search service -> Geo index [search: in-memory cells] : centre cell + 8 neighbours | On a miss, it reads the businesses of nine cells, applies filters, and computes exact distances with the haversine formula.
+  Search service -> Client : ranked page + cursor | It ranks by distance, rating, popularity and text match, and re-ranks the top 100 with a learned model.
+  Owner app [client: business owner] -> Business service [svc: writes] : update business | Owners and users write through the business service. Writes are about 1 per second.
+  Business service -> Business database [db: MySQL] : write row | The relational database is the source of truth.
+  Business database ~> Change stream [stream: Kafka via CDC] : binlog change | A change data capture connector publishes each change to Kafka.
+  Change stream ~> Index builder [worker: updates index] : change event | The builder applies each change to the in-memory index of the search servers.
+  Index builder ~> Geo index : upsert business | Each search server holds a full copy. A nightly rebuild from a database snapshot removes drift.
+  Change stream -x> Index builder : stream down | The index goes stale but search continues. An alert fires when the index is older than 15 minutes. Consumers catch up from their saved offset.
+
+@@ ad-click-aggregator
+flow:
+  Browser [client: ad click] -> Collector [svc: stateless] : POST click, event_id | The collector checks the schema and the token signature, then adds server time and the client's geolocation.
+  Collector -> Click events [stream: Kafka 3-day keep] : batch, acks=all | The collector answers 204 only after all in-sync replicas confirm. Three days of retention allows replay.
+  Click events -> Flink job [worker: 1-minute windows] : consume | Flink drops bad events, dedupes by event_id, applies bot rules, and counts in one-minute event-time windows.
+  Flink job -> OLAP store [db: counts by window] : row per window and dims | The sink replaces any older row with the same key. Replays and retries only write equal data.
+  Stats API [svc: dashboard queries] -> OLAP store : range + filters | A 7-day minute-grain query for one campaign scans only that campaign's segments and returns in tens of milliseconds.
+  Click events ~> Lakehouse [lake: raw Parquet] : deduped raw events | Every few minutes the raw, deduped events are written. This is the source of truth for the batch path.
+  Lakehouse ~> Spark job [worker: exact hourly] : read window | Each hour, and again after the day closes plus 6 hours for late data, Spark dedupes the whole window and applies the final fraud model.
+  Spark job ~> OLAP store : finalized=true rows | The exact counts replace the stream rows for that window. Billing reads only finalized rows.
+  * Flink job: restart from checkpoint | After a failure, Flink restarts from the last 60-second checkpoint and replays Kafka offsets. Recovery takes 1 to 3 minutes.
+
+@@ rtb-bidder
+flow:
+  Exchange [ext: ad exchange] -> Load balancer [lb: L4] : bid request | Exchanges keep long-lived connections, so there is no TLS or TCP setup cost on the hot path.
+  Load balancer -> Bidder [svc: event loop] : bid request | The bidder parses only the fields it needs. Cheap filters reject about 90 percent of requests in under 100 microseconds.
+  Bidder -> User store [db: segments and caps] : user profile, 5 ms | Most reads hit the local cache, about 70 percent. Misses go to the store with a hard 5 ms timeout.
+  Bidder -> Exchange : bid price | The bidder ANDs bitmaps to get about 200 line items, keeps the top 20, predicts pCTR and pCVR, and shades the bid.
+  Bidder ~> Bid log [stream: Kafka] : bid record | The record goes through a lock-free queue that drops on overflow, so the log never slows the bid.
+  Exchange -> Bidder : win notice | The bidder confirms the price and updates spend. Impressions and clicks update the frequency counters.
+  Pacing controller [worker: every second] ~> Bidder : spend multipliers | The controller reads confirmed spend and sends new multipliers. If it stops, bidders decay the last vector toward zero over 5 minutes.
+  User store -x> Bidder : timeout | The bidder never waits. It bids with an empty profile, lower or not at all. After 50 percent errors in 5 seconds it stops calling the store for 10 seconds.
+
+@@ top-k
+flow:
+  Product service [svc: search and posts] -> Item events [stream: Kafka key item_id] : item_id, user_id | A normalizer maps variants such as #WorldCup and #worldcup to one id, so the count is not split.
+  Item events -> Counting worker [worker: minute buckets] : read partition | The worker drops blocked items and duplicates, then adds the event to the current one-minute bucket and each rolling window.
+  Counting worker -> Merger [svc: k-way merge] : local top 200 | Every 10 seconds the worker sends its best 200 items by trend score. Score is (c10 + a) / (b + a): growth against the baseline.
+  Merger -> Redis [cache: global top list] : write top list | The merger applies business filters and writes the merged list. One write per 10 seconds is enough.
+  API server [svc: list in memory] ~> Redis : refresh, every 5 s | API servers keep the list in memory, so readers never call Redis directly.
+  Client [client: app] -> CDN edge [cdn: 10 s cache] : GET /trending | Millions of readers see the same answer, so the CDN caches it for 10 seconds.
+  CDN edge -> API server : GET /trending (miss) | Only a miss reaches an API server.
+  API server -> CDN edge : top list | The CDN stores the answer and serves the next readers.
+  Counting worker -x> Merger : worker crashed | The worker replays the last hour from Kafka. The merger keeps its last list for up to 2 minutes, then marks the result degraded.
+
+@@ leaderboard
+flow:
+  Game server [svc: signed result] -> Score service [svc: signature + limit] : POST score | The game server, not the phone, sends the score. The service checks the signature and the rate limit.
+  Score service -> Score events [stream: Kafka match_id] : score event | The write is durable before the service answers 202, so a slow Redis never blocks the game server.
+  Score events -> Updater [worker: idempotent] : consume | For each event the updater reads the player's best score and decides whether the board changes.
+  Updater -> Score database [db: best per board] : conditional update | It writes the new absolute value with a version check. Running the same event again writes the same number.
+  Updater -> Redis shards [cache: 16 sorted sets] : ZADD packed score | After the database write, the new score goes to the shard chosen by hash(player_id) mod 16.
+  Player app [phone: game app] -> Leaderboard API [svc: caches 1 s] : GET top 100 | Millions of reads share one cached answer per board and region, about one refresh per second.
+  Leaderboard API -> Redis shards : ZREVRANGE 0 99, x16 | All 16 shards answer in parallel. The API merges 1,600 entries and keeps the best 100, in 2 to 5 ms.
+  Leaderboard API -> Player app : top 100 | The global top 100 is always inside the union of the shard lists.
+  Updater -x> Redis shards : primary down | A replica is promoted in 10 to 30 seconds. Writes wait in Kafka and the updater retries, so reads continue.
+
+@@ photo-sharing
+flow:
+  Phone [phone: app] -> Load balancer [lb: regional] : request upload slot | The load balancer applies rate limits per user and per IP.
+  Load balancer -> API server [svc: stateless] : create upload | The server returns a pre-signed URL, so image bytes never pass through app servers.
+  Phone -> Object store [store: images and variants] : PUT chunks | The phone uploads directly in chunks. A bad mobile connection resumes where it stopped.
+  Object store ~> Upload events [stream: Kafka] : upload complete | The object store writes an event when the upload finishes.
+  Upload events -> Image worker [worker: stateless] : consume event | The worker checks the image, strips EXIF location, scans for illegal content, and makes variants and a blurred placeholder.
+  Image worker -> Fan-out service [svc: feed writer] : post_ready | After the variants are saved, the post is set to ready and an event starts the fan-out.
+  Fan-out service -> Feed cache [cache: Redis lists] : LPUSH post id, trim 500 | For accounts under 100,000 followers, only active followers get the post id. Celebrity posts are pulled later.
+  Phone -> API server : GET /feed | The user opens the app and asks for the feed.
+  API server -> Feed cache : read post ids | One Redis call, about 1 ms, gives the precomputed list. The server adds celebrity posts, filters, and ranks.
+  * Feed cache: node lost | Lists can be rebuilt. The user gets a pull-based rebuild from the follow graph, rate limited, with a partial feed first.
+
+@@ payment-system
+flow:
+  Merchant [client: merchant server] -> API gateway [gateway: auth + rate limit] : POST /payments | The call has an Idempotency-Key. The gateway authenticates the merchant and routes by merchant_id.
+  API gateway -> Payment service [svc: state machine] : create payment | The service owns the payment state and all calls to outside systems.
+  Payment service -> Payment database [db: payments + ledger] : insert key, status=created | One transaction stores the key and the payment. A repeated key returns the stored response.
+  Payment service -> Fraud scoring [svc: 100 ms budget] : score payment | The answer is allow, block, or require 3-D Secure.
+  Payment service -> Acquirer [ext: card network] : authorize, ref payment_id | The state is already authorizing, so a crash leaves a trace. The reference lets the acquirer spot a repeat.
+  Payment service -> Payment database : approved + ledger + outbox | One transaction sets the new status, writes the ledger entries, and writes the outbox rows.
+  Payment database ~> Webhook sender [worker: retries] : outbox event via Kafka | A relay publishes events to Kafka in order per payment_id. The sender consumes them and calls the merchant, at least once.
+  Webhook sender ~> Merchant endpoint [ext: merchant URL] : signed webhook | A failed call retries with backoff, from 1 minute up to 3 days. The merchant dedupes by event id.
+  Payment service -x> Acquirer : timeout, outcome unknown | The payment moves to unknown and the client gets 202. A resolver later asks the acquirer by reference.
+  * Payment database: status unknown | Nothing is charged twice. The resolver finds payments stuck in authorizing for more than 30 seconds and settles them.
+
+@@ ticket-booking
+flow:
+  Fan [client: browser] -> CDN edge [cdn: static event page] : GET event page | The page and its JavaScript are static. Fans open it before the sale and join the queue.
+  Fan -> Waiting room [svc: queue service] : join queue | Joins in the pre-queue window get a random number, not an arrival time, so a faster connection gives no gain.
+  Waiting room -> Queue state [cache: Redis tokens] : store token | The queue state is in Redis. If it is lost, tokens are checked again from their signature.
+  Waiting room -> Fan : signed admission cookie | The client polls every 5 to 15 seconds. The service admits a batch each second, based on active sessions and remaining seats.
+  Fan -> Booking API [svc: checks cookie] : hold 2 seats | The admitted user picks seats on the seat map and calls the hold API.
+  Booking API -> Seats database [db: one row per seat] : UPDATE if free or expired | One atomic conditional update claims the seats. If the updated row count equals the seats requested, the hold works.
+  * Seats database: seats held | The hold is stored in the database, so a crash of the booking API does not lose it.
+  Booking API -> Payment service [svc: idempotency key] : charge, idempotency key | The hold is extended by a 2-minute grace period so a slow bank does not cost the seat.
+  Booking API -> Seats database : set sold if still held | One transaction sets the seats to sold with the order id, but only if they are still held.
+  * Seats database: sold | The seats are sold and the order is paid.
+  Expiry job [worker: every few seconds] ~> Seats database : release expired holds | This is only an optimization. The claim query also treats expired holds as free.
+  Seats database -x> Booking API : hold expired | If a user pays after the hold expired and another user took the seat, checkout fails and the payment is voided or refunded.
