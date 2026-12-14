@@ -479,6 +479,14 @@ diagram:
           |
           v
      query: "balance of A?" -> 70    (reads never touch the log)
+flow:
+  Client [client: withdraw 30] -> Command handler [svc: fold and decide] : withdraw 30 from A | A command arrives for account A. The handler must know the current state before it can decide.
+  Command handler -> Event store [log: append-only] : load stream acct-A | The handler reads the stream (or a snapshot plus later events) and folds it into the current state.
+  Command handler -> Event store : append v3 at expected v2 | If the business rules pass, the handler appends MoneyWithdrawn 30 with the version it loaded.
+  Command handler -x> Event store : version conflict | If another command appended first, the version does not match. The append fails and the handler reloads and retries.
+  Event store ~> Balance projector [worker: balances table], Search projector [worker: search index], Publisher [worker: Kafka outbox] : events in order | Each reader subscribes in order with at-least-once delivery.
+  * Balance projector: checkpoint pos 9017 | The projector saves its position, so after a restart it continues from there and not from the start.
+  Balance projector -> Balances [db: read model] : balance of A = 70 | The projector updates the table. Queries read this table and never touch the log.
 example: Take a bank account A with this stream: v1 AccountOpened, v2 MoneyDeposited(100), v3 MoneyWithdrawn(30). Replaying gives balance = 0 + 100 − 30 = 70.
 Command one: "withdraw 50". The handler loads three events, folds them to balance 70, checks the rule 70 − 50 ≥ 0, and appends MoneyWithdrawn(50) at expected version 3. The stream now has v4, and the balance is 20.
 Race. Two clients send "withdraw 50" at the same moment. Both load three events and both compute balance 70. Both decide the withdrawal is valid. Both try to append at expected version 3. The unique index on (stream, version) allows only one to create v4. The second append fails. It reloads four events, folds to balance 20, checks 20 − 50 < 0, and rejects the command with "insufficient funds". No lock was held, and no overdraft happened.
@@ -743,6 +751,13 @@ diagram:
   2. write intents on both ranges  -> each replicated by Raft (majority)
   3. commit record written (atomic) -> txn is committed
   4. resolve intents; readers at time >= t see the new versions (MVCC)
+flow:
+  Client [client: SQL] -> SQL node [svc: any node] : move 10: key 150 to 850 | Any node can take the SQL. It parses, plans and runs the transaction over ranges.
+  SQL node -> Timestamp source [svc: HLC TrueTime or oracle] : take timestamp t | The transaction takes a timestamp first. Readers at a time of t or later will see its writes.
+  SQL node -> Range 7 [db: keys 100-199 leader], Range 12 [db: keys 800-899 leader] : write intents | The two keys sit in two ranges, so the node writes an intent in each range.
+  Range 7, Range 12 -> Raft replicas [db: 3 zones or regions] : replicate by Raft | Each range is a Raft group. A write counts as done when a majority of replicas have it.
+  SQL node -> Range 7, Range 12 : write commit record | One commit record is written atomically. When it is written, the whole transaction is committed.
+  * Range 7: intents resolved | The intents turn into normal values. MVCC lets readers at time t or later see the new versions.
 example: Take a three-region deployment: us-east, us-west and europe. Round trip times are roughly 65 ms between east and west, 80 ms between east and Europe, and 140 ms between west and Europe. A table of accounts is replicated in all three regions with Raft, so the database survives the loss of a whole region. The leaseholder for a range is in us-east.
 A single-row write from a client in us-east. The leader appends to its log and needs one follower to confirm, which is a majority of 3. The nearest follower is us-west at 65 ms. So the write takes about 65 ms plus disk time, say 70 ms. A same-region write would have taken 2 to 5 ms. This is the PACELC cost (L2): even with no failure and no partition, durability across regions costs one wide-area round trip. If you instead place replicas in three zones of one region, a write needs about 2 ms and survives a zone failure but not a regional outage.
 A read from us-east of the same row, at the leader (leaseholder), needs no consensus round: the leaseholder knows it holds the lease and serves from local data, so it is about 1 ms. A client in Europe reading the same row pays about 80 ms to reach the leader, unless the application accepts a slightly stale read from a local follower ("follower read" at a timestamp a few seconds in the past), which costs a few ms.

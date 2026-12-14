@@ -639,6 +639,8 @@ function runin(p){
 function RIN(p, o){ const r = runin(p); return r ? RP(r[1], Object.assign({}, o, {pre:`<strong class="ri">${RI(r[0])}</strong> `})) : RP(p, o); }
 function PR(list){ return (list||[]).map(p=>RIN(p)).join(""); }
 function termsHTML(list){ return list&&list.length ? `<dl class="terms">${list.map(t=>{const i=t.indexOf(" — "); return i<0?`<div><dt>${RI(t)}</dt></div>`:`<div><dt>${RI(t.slice(0,i))}</dt><dd>${RI(capFirst(t.slice(i+3)))}</dd></div>`;}).join("")}</dl>` : ""; }
+// a deep read with a flow: shows the architecture diagram (web/arch.js) in place of its ASCII diagram
+function figHTML(rd){ return rd.arch && window.DTSArch ? `<div class="ap-scene" data-rarch="1"></div>` : diagramHTML(rd.diagram); }
 function diagramHTML(list){ return list&&list.length ? `<figure class="diagram"><pre tabindex="0" aria-label="Diagram">${esc(list.join("\n"))}</pre></figure>` : ""; }
 // "Common misunderstandings": the first sentence (up to "In fact") is the myth, the rest is the fact
 function mythFact(p){
@@ -944,7 +946,7 @@ function nodeRead(n, r, ctx){
     terms:    rd.terms && ["Key terms", ()=>termsHTML(rd.terms)],
     history:  rd.history && ["How we got here", ()=>P(rd.history)],
     intuition:["Why it makes sense", ()=>(rd.intuition&&rd.intuition.length?RP(rd.intuition[0], {cls:"rd-quote", noCallout:true})+P(rd.intuition.slice(1)):"")],
-    how:      ["How it works", ()=>predictHTML(rd.quiz) + P(rd.how) + diagramHTML(rd.diagram) + animHTML(rd.animation) + checkpointHTML(rd.quiz)],
+    how:      ["How it works", ()=>predictHTML(rd.quiz) + P(rd.how) + figHTML(rd) + animHTML(rd.animation) + checkpointHTML(rd.quiz)],
     watch:    (r.scenes||[]).length && ["Watch it work", ()=>watchHTML(n.id, r.scenes)],
     apat:     (r.patterns||[]).length && ["Architecture patterns", ()=>patternsHTML(n.id, r.patterns), r.patterns.length+" pattern"+(r.patterns.length===1?"":"s")],
     example:  rd.example && ["A worked example", ()=>exampleHTML(rd.example)],
@@ -982,7 +984,7 @@ function essayRead(l, r){
   h += sec("value",NO(),"What this layer adds", P(rd.value,"lead"));
   if(rd.terms) h += sec("terms",NO(),"Key terms", termsHTML(rd.terms));
   if(rd.history) h += sec("history",NO(),"How we got here", P(rd.history));
-  h += sec("how",NO(),"How the layers below support it", P(rd.how) + diagramHTML(rd.diagram) + animHTML(rd.animation));
+  h += sec("how",NO(),"How the layers below support it", P(rd.how) + figHTML(rd) + animHTML(rd.animation));
   if(rd.example) h += sec("example",NO(),"A worked example", exampleHTML(rd.example));
   h += sec("intuition",NO(),"Why it makes sense", rd.intuition&&rd.intuition.length?RP(rd.intuition[0], {cls:"rd-quote", noCallout:true})+P(rd.intuition.slice(1)):"");
   if(rd.mistakes) h += sec("mistakes",NO(),"Common misunderstandings", mistakesHTML(rd.mistakes));
@@ -1144,6 +1146,8 @@ async function renderReader(){
   if(c.scene && sp){ const w=$("rs-watch"); if(w) w.scrollIntoView({block:"start"}); try{ sp.root.focus({preventScroll:true}); }catch(e){} }
   const pp = mountPatterns(el, c.pat);
   const dh = c.type==="design" && el.querySelector("[data-darch]"), dd = dh && DES_FULL[c.id];
+  const rh = el.querySelector("[data-rarch]"), rrd = rh && (c.type==="node" ? READS[c.id] : c.type==="layer" ? READS["L"+c.l] : null);
+  if(rh && rrd && rrd.rd.arch){ try{ window.DTSArch.mount(rh, JSON.parse(rrd.rd.arch[0]), {title:"How the parts connect"}); }catch(e){ rh.textContent = ""; } }
   if(dh && dd && dd.rd.arch){ try{ window.DTSArch.mount(dh, JSON.parse(dd.rd.arch[0]), {title:"The request path"}); }catch(e){ dh.textContent = ""; } }
   if(c.pat!==undefined){ const w=$("rs-apat"); if(w) w.scrollIntoView({block:"start"}); const t=el.querySelector(`.ap-tab[data-aptab="${c.pat}"]`); try{ (t||(pp&&pp.root)||w).focus({preventScroll:true}); }catch(e){} }
 }

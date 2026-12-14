@@ -42,6 +42,15 @@ diagram:
   +------------------+
   crash after 4, before 5 -> restart re-runs 42 with same offsets;
   Delta sees batch 42 of this query already committed, skips it
+flow:
+  Driver [svc: plans micro-batch 42] -> Kafka topic [topic: partitions 0..N] : latest offsets? | The driver asks the source for its newest offset in each partition. maxOffsetsPerTrigger can cap the range.
+  Driver -> Checkpoint dir [store: offsets and commits] : write offsets/42 | The plan of the batch is written first, as a write-ahead log. It is durable before any work starts.
+  Driver -> Executors [worker: scan shuffle agg] : run batch 42 | The batch runs as a normal Spark job on that offset range.
+  + Executors -> Checkpoint dir : restore v41 save v42
+  Executors -> Delta sink [lake: Delta table] : write batch 42 | The sink writes the output. Delta records the query ID and batch ID in its transaction log.
+  Driver -> Checkpoint dir : write commits/42 | The commit file is written last. Offsets 42 without commits 42 means the batch is not finished.
+  * Driver: restart after crash | The crash came after the sink write and before commits/42. The restart finds offsets/42 without commits/42.
+  Driver -x> Delta sink : re-run batch 42 | The batch runs again with the same offsets. Delta sees batch 42 of this query already committed and skips it.
 example: A CTV pipeline reads impression events from a Kafka topic with 12 partitions at 30,000 events per second. It counts impressions per campaign in 10-minute tumbling windows by event time, with a 10-minute watermark, in append mode, and writes to Delta. The trigger is ProcessingTime("10 seconds").
 Volume first. Each batch reads 30,000 × 10 = 300,000 events, about 25,000 per Kafka partition. If a batch takes 4 seconds, an event waits between 0 and 10 seconds for its batch to start and then 4 seconds of processing, so its latency is 4 to 14 seconds, about 9 seconds on average. If batches start taking more than 10 seconds, lag grows; that is the sign to add cores.
 Now the watermark, step by step. Batch 1 contains events with event times 12:01 to 12:07. After it, the watermark is 12:07 − 10 min = 11:57. Batch 2 contains events from 12:05 to 12:12 and one late event at 11:58, which belongs to window [11:50, 12:00). The watermark in force is 11:57, below that window's end of 12:00, so the window is still open and the late event is counted. After batch 2, the maximum event time is 12:12, so the watermark becomes 12:02. In batch 3, the window [11:50, 12:00) has an end below 12:02, so Spark emits its final count to Delta and deletes its state. An event at 11:59 arriving in batch 3 is dropped, because its window is already closed. It was 13 minutes late, more than the 10-minute delay, so dropping it does not break the guarantee.
@@ -122,6 +131,14 @@ diagram:
        |
        v
   HDFS output: part-r-00000 ... part-r-(R-1), 3 replicas each
+flow:
+  Client [client: submits the job] -> ApplicationMaster [svc: one per job] : submit job and JAR | The client computes the input splits and copies the JAR and configuration to HDFS. YARN starts the ApplicationMaster.
+  ApplicationMaster -> Map task [worker: one per split] : container near block | The scheduler tries a node with a replica first, then the same rack, then any node.
+  HDFS input [store: 128 MB blocks x 3] -> Map task : read block | Most maps read their 128 MB from a local disk instead of the network.
+  Map task -> Map output [store: local disk] : sorted spill files | A 100 MB buffer is sorted by partition and key and spilled. The output stays on local disk, not in HDFS.
+  Reduce task [worker: R reducers] -> Map output : fetch partition over HTTP | Each reducer pulls its partition from every map. With M maps and R reducers this makes M x R transfers.
+  Reduce task -> HDFS output [store: part-r files x3] : part-r-00000 | reduce() runs once per key. The output goes to a temporary directory and is moved when the attempt succeeds.
+  Map task -x> ApplicationMaster : attempt failed | A failed task attempt is retried on another node, up to 4 attempts by default.
 example: Start with word count on two tiny splits and R = 2 reducers. Split 1 is "the cat sat"; split 2 is "the dog sat the". Map 1 emits (the,1), (cat,1), (sat,1). Map 2 emits (the,1), (dog,1), (sat,1), (the,1), and its combiner merges these into (the,2), (dog,1), (sat,1), so 3 pairs cross the network instead of 4. Suppose the partitioner sends "sat" and "the" to reducer 0 and "cat" and "dog" to reducer 1. Reducer 0 fetches its partition from both maps and, after the merge, sees sat → [1, 1] and the → [1, 2]; it writes sat 2 and the 3. Reducer 1 sees cat → [1] and dog → [1]. Notice that the combiner is correct here only because addition can be done in any order and in any grouping.
 Now a realistic size, as in the diagram. A job counts events per device over 1 TiB of logs in 128 MiB blocks: 1,048,576 MiB / 128 MiB = 8,192 splits, so 8,192 map tasks. The cluster has 100 nodes with 16 containers each, 1,600 slots. The maps need 8,192 / 1,600 ≈ 5.1 waves, so 6 rounds; if a map takes 60 seconds, the map phase takes about 6 minutes.
 Choose R. The Hadoop guide suggests 0.95 × the number of slots, so R ≈ 0.95 × 1,600 = 1,520 reducers, all of which can start at once. Suppose the combiner shrinks the map output to 200 GB. Each map then produces 200 GB / 8,192 ≈ 24 MB, cut into 1,520 partitions of about 16 KB each. The shuffle is 8,192 × 1,520 ≈ 12.5 million separate fetches of 16 KB. That is why shuffles are limited by request overhead and disk seeks, not only by bandwidth, and why fewer, larger reducers or compressed map output often help. Each reducer receives 200 GB / 1,520 ≈ 132 MB, which it can merge mostly in memory.
@@ -197,6 +214,17 @@ diagram:
 
   every namespace change: edit log -> 3 JournalNodes (majority ack);
   the standby NameNode replays the edits and is ready to take over
+flow:
+  Client [client: HDFS client] -> NameNode [svc: namespace and block map] : create /logs/a.parquet | The NameNode keeps metadata only, all in memory. File data never passes through it.
+  NameNode -> Client : block 7 -> DN1 DN4 DN5 | The rack-aware policy puts one replica near the writer and two on one other rack.
+  Client -> DataNode 1 [store: rack A] : 64 KB packets | The client sends data straight to the first DataNode in 64 KB packets. A CRC32C checksum covers each 512 bytes.
+  DataNode 1 -> DataNode 4 [store: rack B] : forward packets | Each DataNode stores a packet and forwards it to the next one.
+  + DataNode 4 -> DataNode 5 [store: rack B] : forward packets
+  DataNode 5 -> DataNode 4 : ack | Acknowledgements flow back along the same chain. The client keeps a window of packets in flight.
+  DataNode 1 ~> NameNode : heartbeat every 3 s | Each DataNode sends a heartbeat every 3 seconds and a full block report every 6 hours.
+  NameNode -> Journal nodes [log: 3 JournalNodes] : edit log entry | Every namespace change goes to 3 JournalNodes. The NameNode continues when a majority (two) acknowledge.
+  Journal nodes -> Standby NameNode [svc: replays the edits] : edits | The standby keeps an up-to-date copy of the namespace. It can take over within seconds.
+  DataNode 4 -x> NameNode : heartbeats stop | After about 10.5 minutes without heartbeats the node is dead. The NameNode schedules new copies of blocks with fewer than three replicas.
 example: Take 100 TiB of event data in a cluster of 100 DataNodes. Stored as 128 MiB files, it is 100 × 1,048,576 MiB / 128 MiB = 819,200 files with one block each, about 1.64 million namespace objects. At roughly 150 bytes each, the NameNode needs about 246 MB of heap for them, which is trivial. Now suppose a careless streaming job wrote the same data as 1 MiB files. That is 104,857,600 files and as many blocks, about 210 million objects, or roughly 31 GB of heap at 150 bytes each (closer to 70 GB at LinkedIn's measured 350 bytes). The data is the same; the metadata is 128 times larger. Every job listing those files also makes 128 times more NameNode calls, and a MapReduce or Hive job would launch 128 times more tasks. This is the small-files problem in one calculation.
 Storage cost next. With 3-way replication the 100 TiB needs 300 TiB of raw disk. With RS-6-3 it needs 100 × 9 / 6 = 150 TiB, saving 150 TiB, and it survives any 3 failed blocks per stripe instead of 2.
 Now a write. One 128 MiB block is sent as 128 MiB / 64 KiB = 2,048 packets. Checksums are 4 bytes for each 512 bytes, so the block's checksum file is 128 MiB / 512 × 4 bytes = 1 MiB, about 0.8% extra. If the writer runs on DN1, the first copy is written locally, and each byte then crosses the network twice: DN1 to DN4 between racks, and DN4 to DN5 inside rack B.

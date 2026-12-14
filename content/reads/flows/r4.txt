@@ -1,0 +1,133 @@
+# Batch r4: architecture flows for deep reads
+# skip parquet: file layout and footer, a byte format
+# skip browser: one render pipeline and event loop inside a process
+# skip cv: layers of a CNN and a ViT, no messages between parts
+# skip nlp: one model pipeline of stages, no separate parts
+# skip diffusion: noise process and training formula
+# skip multimodal: model designs, layers and token streams
+# skip storageengine: internal structure of two engines, B-tree and LSM
+# skip hpc: ring pattern among ranks is a data movement pattern, ASCII shows it better
+# skip cpucomp: core internals and cache latency numbers
+# skip cloudcomp: nested layers of a region, no message path
+# skip containers: stack of layers, namespaces and cgroups
+# skip virtualization: layers and address translation walk
+# skip mlops: a loop of pipeline stages, not a request path
+@@ schemareg
+flow:
+  Producer [client: serializer] -> Schema registry [svc: HTTP service] : POST orders-value schema | The serializer sends the schema text under the subject orders-value before it sends any message.
+  Schema registry -> Schemas topic [log: _schemas compacted] : write schema | If the schema is compatible, the registry gives it a global ID and writes it to the single-partition _schemas log.
+  + Schema registry -> Producer : ID = 17
+  Producer -> Orders topic [topic: orders] : [00][ID 17][Avro bytes] | The message carries only a magic byte and the ID, so the schema text is not repeated in every message.
+  Orders topic -> Consumer [worker: reader] : read ID 17 | The consumer reads the ID from the first bytes of the message.
+  Consumer -> Schema registry : GET /schemas/ids/17 | The consumer asks for the schema text once and caches it forever. Then it decodes with the writer schema.
+  Schema registry -x> Producer : 409 incompatible | A schema that breaks the compatibility mode gets HTTP 409 with a message, and nothing is written to _schemas.
+@@ eventsourcing
+flow:
+  Client [client: withdraw 30] -> Command handler [svc: fold and decide] : withdraw 30 from A | A command arrives for account A. The handler must know the current state before it can decide.
+  Command handler -> Event store [log: append-only] : load stream acct-A | The handler reads the stream (or a snapshot plus later events) and folds it into the current state.
+  Command handler -> Event store : append v3 at expected v2 | If the business rules pass, the handler appends MoneyWithdrawn 30 with the version it loaded.
+  Command handler -x> Event store : version conflict | If another command appended first, the version does not match. The append fails and the handler reloads and retries.
+  Event store ~> Balance projector [worker: balances table], Search projector [worker: search index], Publisher [worker: Kafka outbox] : events in order | Each reader subscribes in order with at-least-once delivery.
+  * Balance projector: checkpoint pos 9017 | The projector saves its position, so after a restart it continues from there and not from the start.
+  Balance projector -> Balances [db: read model] : balance of A = 70 | The projector updates the table. Queries read this table and never touch the log.
+@@ newsql
+flow:
+  Client [client: SQL] -> SQL node [svc: any node] : move 10: key 150 to 850 | Any node can take the SQL. It parses, plans and runs the transaction over ranges.
+  SQL node -> Timestamp source [svc: HLC TrueTime or oracle] : take timestamp t | The transaction takes a timestamp first. Readers at a time of t or later will see its writes.
+  SQL node -> Range 7 [db: keys 100-199 leader], Range 12 [db: keys 800-899 leader] : write intents | The two keys sit in two ranges, so the node writes an intent in each range.
+  Range 7, Range 12 -> Raft replicas [db: 3 zones or regions] : replicate by Raft | Each range is a Raft group. A write counts as done when a majority of replicas have it.
+  SQL node -> Range 7, Range 12 : write commit record | One commit record is written atomically. When it is written, the whole transaction is committed.
+  * Range 7: intents resolved | The intents turn into normal values. MVCC lets readers at time t or later see the new versions.
+@@ searchengine
+flow:
+  Client [client: search request] -> Coordinator [svc: any node] : red running shoes | Any node can be the coordinator. It analyzes the text into the terms red, run and shoe.
+  Coordinator -> Shard 0 [search: segments], Shard 1 [search: segments], Shard 2 [search: segments], Shard 3 [search: segments] : query each shard | The coordinator sends the query to one copy of every shard.
+  Shard 0, Shard 1, Shard 2, Shard 3 -> Coordinator : top (from+size) ids | Each shard scores its own documents with BM25 and returns only ids and scores, not the documents.
+  * Coordinator: global top-k | The coordinator merges the shard lists into one global top-k list.
+  Coordinator -> Shard 0, Shard 2 : fetch docs for winners | Only the shards that hold winning documents are asked for the full text. This saves network and disk work.
+  Coordinator -> Client : top-k hits | The client gets the final page of results.
+@@ serverless
+flow:
+  Event [client: HTTP S3 queue or timer] -> Front end [gateway: auth and routing] : event | The front end checks the call and finds the function configuration.
+  Front end -> Placement [svc: finds an environment] : no idle env | Placement looks for an idle environment for this function. This time it finds none.
+  Placement -> Environment [worker: microVM] : start microVM | It picks a host and starts a new sandbox. A microVM starts in about 125 ms.
+  * Environment: init code done | Code and runtime load, and init code runs. This is the cold start: 100 ms to over 1 s.
+  Front end -> Environment : run handler | The environment runs the handler. It handles one request at a time.
+  Front end -> Environment : next event, warm | The idle environment stays alive for minutes, so the next request skips the cold start and runs in about ms.
+  Environment -> State [store: S3 or DynamoDB] : read and write state | State must live outside the environment, because the environment is destroyed after it stays idle.
+@@ orchestration
+flow:
+  Operator [user: kubectl or CI] -> API server [gateway: control plane] : desired state YAML | The user declares what should run. The API server accepts it.
+  API server -> etcd [db: Raft 3-5 members] : store spec | The spec is saved in etcd. Raft keeps the 3 to 5 members in agreement.
+  API server -> Controller manager [svc: reconcile loops] : watch: new Deployment | The controller watches the API server and compares the actual state with the spec.
+  + Controller manager -> API server : create Pods
+  API server -> Scheduler [svc: filter score bind] : watch: unbound Pod | The scheduler filters nodes, scores them and binds the Pod to one node.
+  + Scheduler -> API server : bind Pod to node
+  API server -> Kubelet [worker: node and runtime] : Pods bound to my node | Each kubelet watches for Pods bound to its node, runs them, and reports status back.
+  + Kubelet -> API server : report status
+  * Controller manager: leader holds Lease | In a high-availability setup, controllers use a Lease. Only the leader acts, so two copies do not fight.
+@@ mqueue
+flow:
+  Web app [svc: producer], Cron [worker: producer] -> Queue [queue: broker] : send message | Producers send messages and do not wait for a consumer. The queue keeps them in order.
+  Queue -> Worker A [worker: consumer] : m1 in flight | The queue hands m1 to worker A and starts a timer. The message is hidden, not deleted.
+  Worker A -> Queue : ack m1 | The worker finishes and sends an ack, so the queue deletes m1.
+  Queue -> Worker B [worker: consumer] : m2 in flight | Worker B gets m2. The queue starts a timer for it too.
+  Queue -x> Worker B : timer expires | Worker B sends no ack in time. The queue puts m2 back in the queue to try again.
+  Queue ~> Dead-letter queue [queue: DLQ] : after 5 attempts | If a message keeps failing, it moves to the dead-letter queue by default after 5 delivery attempts.
+@@ catalog
+flow:
+  Engine [client: Spark Trino or Flink] -> Catalog API [gateway: one entry point] : resolve main.sales.orders | The engine asks the catalog for a table by name, and not for files.
+  Catalog API -> Policy [svc: grants and masks] : check grants | Policy checks the grants, column masks and row filters for this user.
+  Catalog API -> Table pointer [db: v5 to v6] : compare-and-swap | A commit moves the pointer from v5 to v6 only if it still points to v5. Two writers cannot both win.
+  Catalog API -> Engine : location and creds | The engine gets the table location and short-term credentials.
+  Engine -> Object storage [store: metadata and parquet] : read data files | The engine reads metadata and data files directly from object storage.
+  Catalog API ~> Lineage graph [db: audit and lineage] : audit log | Each access is written to the audit log and lineage graph in the background.
+@@ servicemesh
+flow:
+  Control plane [svc: istiod] -> Sidecar A [gateway: Envoy proxy], Sidecar B [gateway: Envoy proxy] : xDS config + certs | The control plane gives each proxy its routes, policy from the Kubernetes API, and a certificate with a SPIFFE id.
+  App A [svc: pod A] -> Sidecar A : plain request | App A calls service B. Rules in the pod send the call to its own sidecar. The app does not know.
+  Sidecar A -> Sidecar B : mTLS | The two sidecars authenticate each other with their certificates and encrypt the traffic.
+  Sidecar B -> App B [svc: pod B] : plain request | Sidecar B checks the policy and passes the request to app B. That is two extra proxy hops per call.
+  Sidecar A ~> Control plane : metrics and trace spans | The proxies send metrics and trace spans out, so the apps need no code for this.
+@@ apigateway
+flow:
+  Client [client: mobile web partner] -> API gateway [gateway: one entry point] : GET /v2/orders/* | All client types call the gateway. It ends TLS and applies limits.
+  * API gateway: JWT and scope checked | It verifies the JWT with a cached key and checks the scope orders:read.
+  API gateway -x> Client : 401 / 403 / 429 | A bad token, a missing scope or a hit rate limit is rejected here, before any backend work.
+  API gateway -> Orders v2 [svc: backend] : route /v2/orders/* | The route maps the path to the orders backend. The gateway applies a token bucket per key, rewrites headers and sets timeouts and retries.
+  API gateway -> Users [svc: backend], Search [svc: backend] : other routes | Other paths go to other backends. The gateway also writes logs, metrics and a trace id for each call.
+@@ loadbalancing
+flow:
+  Client [client: browser or app] -> L4 tier [lb: ECMP and Maglev] : TCP connection | The L4 tier works per connection. It hashes the connection and uses a table, with no HTTP parsing.
+  L4 tier -> L7 A [lb: proxy], L7 B [lb: proxy] : packets | Packets of one connection always reach the same L7 proxy.
+  L7 A -> Backend 1 [svc: server], Backend 2 [svc: server] : route and balance | The L7 tier works per request. It routes, ends TLS, retries and picks a backend.
+  L7 B -> Backend 2, Backend 3 [svc: server] : route and balance | Another proxy shares the same backends, so no single proxy is a bottleneck.
+  L7 A -> Backend 2 : GET /healthz every 5 s | Each proxy checks the health of its backends every 5 seconds.
+  L7 A -x> Backend 2 : health check fails | After 3 failures in a row the backend is taken out of the pool.
+  * Backend 2: back after 2 successes | After 2 successful checks the backend is put back in.
+@@ cdn
+flow:
+  User [user: Mumbai] -> Edge PoP [cdn: Mumbai] : DNS or anycast | DNS or anycast steers the user to the nearest point of presence.
+  Edge PoP -> Edge server [cache: RAM and disk] : hash(URL) to one server | A balancer hashes the URL. All requests for one object go to the same server, so the disk is used once.
+  Edge server -> User : cache hit | If the object is fresh, the server replies at once. A hit takes about 20 ms.
+  Edge server -> Shield tier [cdn: Singapore] : cache miss | On a miss the request goes to the shield tier, one more cache closer to the origin.
+  Shield tier -> Origin [svc: Virginia] : one request | Many misses for the same object are collapsed into one request to the origin.
+  Origin -> Shield tier : object + Cache-Control | The origin sends the object and the Cache-Control header. The caches store it. This first request takes 150 to 250 ms.
+@@ workflow
+flow:
+  Scheduler [svc: scheduler loop] -> State store [db: run task state tries] : find runs due | The scheduler finds runs that are due by schedule or asset update. It reads their state.
+  Scheduler -> Executor [worker: pod or Spark] : run extract | A task is ready when all upstream tasks are ok. The scheduler hands it to an executor, within pool limits.
+  Executor -> Scheduler : extract ok | The executor reports success. The scheduler stores the state, and then transform becomes ready.
+  Scheduler -> Executor : run transform | The next ready task is handed over in the same way.
+  Executor -x> Scheduler : transform failed | The task has a retry policy. The scheduler retries it before it gives up.
+  Scheduler ~> Alerting [ext: alert channel] : retries used up | When all retries fail, the scheduler sends an alert.
+  * State store: run 10-25 FAIL x3 | Load and report do not start, because their upstream task did not finish ok. Other dates run on.
+
+@@ featurestore
+flow:
+  Raw events [log: tables and streams] -> Feature pipelines [worker: batch and stream] : events | Batch jobs compute slow features like 90-day averages; stream jobs compute fast ones like clicks in 10 minutes.
+  Feature pipelines -> Registry [db: definitions] : name entity source version | One definition per feature, with its owner and freshness target, so both stores compute the same thing.
+  Feature pipelines -> Offline store [lake: full history] : rows with timestamps | Every value is kept with the time it became valid, so the table can answer "as of" questions.
+  Offline store -> Training [job: point-in-time join] : value as of event time | Each example gets the latest row at or before its event time, never a value from the future.
+  Offline store -> Online store [cache: Redis or DynamoDB] : materialize latest | A job copies only the newest value per entity: key device_id, value the feature vector.
+  Model service [svc: live request] -> Online store : lookup device_id | The service gets the whole vector in one round trip, about 1 to 10 ms at p99.

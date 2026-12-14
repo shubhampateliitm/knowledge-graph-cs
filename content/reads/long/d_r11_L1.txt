@@ -307,6 +307,14 @@ diagram:
                  automatic rollback to the previous artifact
 
   feedback: unit tests < 10 min | deploy to prod: minutes to hours
+flow:
+  Developer [user: push or PR] -> Git platform [svc: version control] : commit or pull request | A push or pull request starts the pipeline through a webhook.
+  Git platform -> CI runner [worker: clean container] : webhook + commit hash | The runner checks out the exact commit, so every result is tied to a hash.
+  CI runner -> Artifact registry [store: image by digest] : image@sha256 (built once) | The build makes one immutable image. The same image goes through all environments, so what you tested is what you deploy.
+  CI runner -> Test database [db: real DB in container] : integration tests | Unit tests take milliseconds. Integration tests use real dependencies, and lint and scans run alongside.
+  Artifact registry -> Staging [svc: smoke tests] : deploy image | The image goes to staging first, where smoke tests run.
+  Staging -> Production [svc: canary 1% then 100%] : promote 1% 10% 50% 100% | The new version takes a growing share of traffic, and each step is checked.
+  Production -x> Artifact registry : metrics worse: rollback | If metrics are worse than the baseline, the pipeline rolls back to the previous artifact automatically.
 example: A team of 20 developers opens about 100 pull requests per day. Their pipeline takes 12 minutes: 4 for build, 3 for unit tests and 5 for integration tests. They keep 300 tests that run on every pull request.
 Flaky tests, with arithmetic. Suppose that 5 of the 300 tests are flaky, and each of them fails at random on 10% of runs even when the code is correct. A run has a false failure if at least one of them fails: 1 − 0.9⁵ ≈ 41%. Four runs in ten are red for no reason. Developers then press "re-run" without reading the failure, and later they also ignore real failures. If 30 tests were flaky, the chance would be 1 − 0.9³⁰ ≈ 96%. Google reported that almost 16% of its tests had some flakiness and about 1.5% of all test runs reported a flaky result, and that about 84% of pass-to-fail transitions involved a flaky test (Google Testing Blog, 2016). The fix is to measure the flake rate per test, quarantine the worst automatically, and fix or delete them.
 Batch size, with arithmetic. Suppose each change has a 5% chance of containing a defect that production will reveal. If you deploy once per change, a failure points to one change, and you roll back one change. If you deploy weekly with 50 changes, the chance that at least one is bad is 1 − 0.95⁵⁰ ≈ 92%. When it fails, you must find which of 50 changes is guilty. A binary search takes about log₂(50) ≈ 6 rounds of deploy and test, which is hours. So frequent small deployments do not cause more failures per change; they make each failure cheap to find and fix. This is the quantitative reason behind "deploy small and often".
@@ -572,6 +580,15 @@ diagram:
       ack "committed"             stream WAL to replicas
                                   (sync: wait; async: don't)
    later: checkpoint writes dirty pages; after a crash: replay the WAL
+flow:
+  Client [client: app] -> Connection pool [gateway: pool] : SQL | A pool lends a connection, because each connection costs memory and a process or thread.
+  Connection pool -> Executor [svc: parse plan execute] : parsed statement | The planner picks an access path with statistics. A primary key lookup uses the index.
+  Executor -> Buffer pool [cache: pages + B+tree] : index lookup + MVCC check | The root and upper index pages are usually in memory. A snapshot sees only committed versions.
+  Executor -> WAL [log: redo records] : append redo record | The page changes in memory only, and a redo record goes to the log buffer.
+  Executor -> WAL : COMMIT: fsync | One sequential write makes the commit durable. Group commit shares it between transactions.
+  Executor -> Client : committed | The client gets the ack only after the log is on disk.
+  WAL ~> Replica [db: sync or async] : stream WAL | The log streams to replicas. A synchronous replica makes commit wait, an asynchronous one does not.
+  * Buffer pool: checkpoint writes dirty pages | Later a checkpoint writes the dirty pages. After a crash the database replays the WAL.
 example: Take a bank transfer of 100 from account A (balance 500) to account B (balance 200), run in one transaction:
 BEGIN; UPDATE accounts SET balance = balance - 100 WHERE id = 'A'; UPDATE accounts SET balance = balance + 100 WHERE id = 'B'; COMMIT;
 Execution. The first UPDATE finds row A through the primary key B+tree (three page reads, probably all cached), takes a row lock on A, creates a new version with balance 400, and appends a redo record to the WAL. The second UPDATE does the same for B, giving 300. Both new versions are invisible to other transactions until commit, so a concurrent report reads 500 and 200 (a total of 700, correct). At COMMIT the log gets a commit record and is forced to disk. If the fsync takes 0.2 ms, the transaction is durable after about 0.2 ms plus a few tens of microseconds of CPU. The locks are released, and the new versions become visible together: atomicity.
@@ -656,6 +673,13 @@ diagram:
   +--------------+                         +--------------------------+
    same commit timestamps on both sides  ->  consistent snapshot reads
    separate nodes  ->  scans cannot steal CPU from transactions
+flow:
+  App [client: OLTP writes] -> SQL layer [gateway: optimiser] : INSERT UPDATE | The optimiser picks the row or the column format for each table.
+  SQL layer -> Row store [db: TiKV B-tree WAL] : transactional write | Writes go to the row store, which commits through Raft with its own commit timestamps.
+  Row store ~> Column replica [db: delta + stable segments] : Raft log (learner) | The column node is a learner. It gets the same log but has no vote, so it cannot delay a commit.
+  Analyst [user: OLAP queries] -> SQL layer : analytic query | Analytic queries go through the same SQL layer.
+  SQL layer -> Column replica : scan | Scans run on separate nodes, so they cannot take CPU from transactions.
+  Column replica -> Row store : ask commit position | The replica waits until it has applied the log up to that point. The result is a consistent snapshot.
 example: An online shop has an orders table with 500 million rows, 300 bytes per row (150 GB), and 40 columns. The application inserts about 5,000 orders per second at peak. Two reads matter. The fraud check, at order time, needs this card's orders in the last ten minutes: an index lookup returning about 5 rows, 1 to 2 ms. The business dashboard needs revenue by category by hour for the last 24 hours. At the peak rate that would be 5,000 × 86,400 = 432 million rows, but the average day is lower, say 100 million rows, and the query needs only 3 of the 40 columns.
 Separate warehouse. A pipeline copies new rows every 15 minutes. The dashboard is up to 15 minutes old, plus load time. The fraud check cannot use the warehouse. Two systems must be run, and totals sometimes disagree after pipeline failures.
 Row store only. The dashboard query on the OLTP database scans 100 million rows × 300 bytes = 30 GB of pages, evicts hot pages from the buffer pool and competes for I/O. Transaction latency, which was 5 ms at the 99th percentile, may rise to 40 ms during the scan. This is the reason for the split in the first place.

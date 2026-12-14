@@ -418,6 +418,13 @@ diagram:
         |                      |                    | rt_sigreturn|
         +----------------------+--------------------+-------------+
   SIGKILL and SIGSTOP: always default, cannot be caught or blocked
+flow:
+  Parent [svc: pid 100] -> Kernel [svc: fork and signals] : fork() | The kernel copies page tables and marks pages read-only (copy on write), so the copy is cheap.
+  Kernel -> Child [svc: pid 101] : returns 0 | The child sees 0 from fork. The parent sees 101. The child sets up files with dup2() and close.
+  Child -> Kernel : exec("ls") | The child replaces its program image with ls, runs it, and then calls exit(0).
+  Kernel -> Process table [db: exit status kept] : child ended | The exit status stays in the process table. The child is a zombie until the parent reaps it.
+  Kernel -> Parent : SIGCHLD | The kernel tells the parent that the child ended, and the parent can now collect the status.
+  Parent -> Kernel : waitpid(101) | waitpid returns the exit status and the kernel frees the process table entry.
 example: Take a stateless web service running in a Kubernetes pod. A rolling update deletes the old pod. The kubelet sends SIGTERM to the container's main process and starts a timer for `terminationGracePeriodSeconds` (30 seconds by default). If the process is still alive when the timer ends, the kubelet sends SIGKILL. The service handles about 200 requests per second, each taking up to 2 seconds, so up to 400 requests are in flight at any moment.
 Without a handler, SIGTERM kills the process at once. About 400 requests are cut off; clients see connection resets. With a handler, the sequence is: the handler sets a flag; the main loop stops accepting new connections; it waits for the in-flight requests to finish (at most about 2 seconds); it closes database connections and flushes buffers; it exits with code 0. The pod terminates in about 3 seconds, and no request is lost.
 A Python version of the pattern:

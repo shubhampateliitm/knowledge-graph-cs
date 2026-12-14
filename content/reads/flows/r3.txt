@@ -1,0 +1,151 @@
+# Batch r3: flows for deep reads (etcd to kinesis)
+# skip grpc: layers of one call stack on one HTTP/2 connection
+# skip cilium: kernel hooks and maps in one node, mostly a layer stack
+# skip fastapi: layers inside one process, not separate parts
+# skip redpanda: thread-per-core layout inside one machine
+# skip scala: compiler phases, a pipeline of one tool
+# skip python: interpreter internals and object layout
+# skip golang: scheduler internals (G, P, M) inside one process
+# skip cpp: build stages and stack frame layout
+# skip llvm: compiler stages, front ends and back ends
+# skip wasm: module layout and engine internals
+# skip cuda: GPU hierarchy and memory speed ladder
+# skip v8: tier ladder inside one engine, object shapes
+
+@@ etcd
+flow:
+  kube-apiserver [client: Kubernetes] -> Leader [svc: term 7 WAL fsync] : gRPC Put pod key | The client sends a Put to a member. A follower would forward it to the leader, so the leader starts the write.
+  Leader -> Follower 1 [svc: WAL fsync], Follower 2 [svc: WAL fsync] : AppendEntries | The leader appends a log entry to its WAL and sends it to the followers. Each follower writes it to its own WAL and calls fdatasync.
+  Follower 1 -> Leader : ack after fsync | One follower acknowledges. The leader plus this follower are 2 of 3 members, which is a majority.
+  * Leader: committed | A majority has the entry on disk, so the entry is committed. No new leader can lose it, because a new leader needs a majority vote.
+  Leader -> State machine [db: bbolt and B-tree] : apply in log order | Every member applies committed entries in order. The key index lives in RAM and the revisions are stored on disk in bbolt.
+  Leader -> kube-apiserver : reply after apply | The leader answers the client only after it has applied the write.
+  State machine ~> Watchers [client: watch streams] : event put rev 1001 | Watchers get an event with the new revision. Every write waits for the slowest disk in the fastest majority.
+
+@@ terraform
+flow:
+  Terraform CLI [svc: plan and apply] -> main.tf [store: desired state] : read configuration | Terraform reads the configuration: the vpc, the subnet, the security group sg.web and the VM vm.app.
+  Terraform CLI -> terraform.tfstate [store: known resources] : read state | The state file maps names to real ids. It has no sg.web yet, so Terraform knows it was never created.
+  Terraform CLI -> Cloud API [ext: real resources] : refresh | Terraform asks the cloud what really exists now, for example the VM i-09f of type t3.
+  * Terraform CLI: plan ready | The diff gives a plan: create sg.web and update vm.app from t3 to t3.large.
+  Terraform CLI -> Cloud API : create sg.web | Apply runs in dependency order. The vpc comes first, then the subnet and security group in parallel.
+  Terraform CLI -> Cloud API : update vm.app | The VM depends on the subnet and the security group, so it is changed last. Destroy runs in the reverse order.
+
+@@ prometheus
+flow:
+  Service discovery [svc: K8s API EC2 Consul] -> Prometheus [svc: scrape pools and rules] : target list | Discovery finds the targets. Relabeling rules then filter and rewrite the labels before Prometheus scrapes them.
+  Prometheus -> Pods [svc: /metrics endpoints] : HTTP GET every 15 s | Prometheus pulls the metrics from each pod. The samples go to the head block in RAM and to the WAL on disk.
+  Prometheus ~> Thanos or Mimir [lake: long-term store] : remote write | Every 2 hours the head becomes a block on disk. Remote write also sends samples to a long-term store.
+  Grafana [client: dashboards] -> Prometheus : PromQL | Grafana queries Prometheus with PromQL and draws the result in a panel.
+  Prometheus -> Alertmanager [svc: group and silence] : firing alerts | The rules engine checks alert rules. When a rule fires, Prometheus sends the alert to Alertmanager.
+  Alertmanager -> PagerDuty or Slack [ext: notification] : grouped alert | Alertmanager groups the alerts, applies silences and sends one notification to the on-call channel.
+
+@@ otel
+flow:
+  checkout [svc: span A] -> orders [svc: span B] : HTTP + traceparent | The caller adds a traceparent header with the trace ID and its own span ID, so the next service can join the trace.
+  orders -> payments [svc: span C] : gRPC + traceparent | The same header travels on every hop. All spans share one 16-byte trace ID.
+  payments -> postgres [db: span D] : SQL | The database call becomes the last span. One trace is now A, B, C and D.
+  checkout, orders, payments ~> Collector [gateway: OTLP 4317 and 4318] : OTLP spans | The SDK in each process sends data to the Collector over OTLP, by gRPC on port 4317 or HTTP on port 4318.
+  * Collector: batch and enrich | Receivers take the data in. Processors batch, enrich and retry. A gateway tier can also do tail sampling and routing.
+  Collector -> Tempo or Jaeger [search: traces] : export traces | An exporter sends traces to a trace backend.
+  Collector -> Prometheus or Mimir [db: metrics] : export metrics | Metrics go to a metrics backend.
+  Collector -> Loki [store: logs] : export logs | Logs go to a log backend. The app code does not change when you change a backend.
+
+@@ s3
+flow:
+  Spark executor [client: S3 client] -> S3 front end [gateway: IAM policy throttle] : PUT part-0001.parquet | The front end checks the caller with IAM, checks the policy, applies throttling and routes the request.
+  S3 front end -> Index [db: key to shard list] : bucket + key | The index subsystem maps (bucket, key) to a list of shards. It keeps sorted keys and is strongly consistent.
+  S3 front end -> AZ a [store: shards 1-3], AZ b [store: shards 4-6], AZ c [store: shards 7-9] : data + parity shards | The object becomes k data shards plus m parity shards. They are spread over three Availability Zones.
+  Scrubber [worker: background repair] ~> AZ b : rebuild lost shard | Background jobs scrub the disks and repair lost shards. Any k of the 9 shards can rebuild the object.
+
+@@ istio
+flow:
+  K8s API [svc: services and pods] -> istiod [svc: xDS server and CA] : watch config | The control plane watches Kubernetes and computes the configuration for the proxies.
+  istiod -> Envoy A [gateway: sidecar of pod A], Envoy B [gateway: sidecar of pod B] : xDS + certs | istiod pushes the configuration and the mTLS certificates to each Envoy proxy.
+  App A [svc: pod A] -> Envoy A : out to port 15001 | In sidecar mode, iptables rules send the outbound traffic of the app to its Envoy.
+  Envoy A -> Envoy B : mTLS | The two proxies talk with mutual TLS. The apps do not change.
+  Envoy B -> App B [svc: pod B] : in from port 15006 | iptables sends the inbound traffic to the sidecar first. The sidecar then passes it to the app.
+
+@@ grafana
+flow:
+  Browser [client: React UI] -> Grafana server [svc: Go back end] : load dashboard JSON | The browser asks for a dashboard. The server checks auth, folders and teams first.
+  Grafana server -> Settings DB [db: SQLite or Postgres] : read dashboard | Grafana keeps only its own settings in a small SQL database. It does not store the telemetry.
+  Browser -> Grafana server : panel query | Each panel sends its query to the server, which proxies it through a data source plug-in.
+  Grafana server -> Prometheus [db: metrics], Loki [store: logs], Tempo [store: traces] : PromQL LogQL TraceQL | Each plug-in speaks the language of its back end. The server turns the answers into data frames.
+  Grafana server -> Alertmanager [svc: notification policy] : firing alert | The alert scheduler uses the same plug-ins. A rule moves from Normal to Pending to Firing, then goes to Alertmanager.
+  Alertmanager -> Slack or PagerDuty [ext: notification] : notify | The notification policy chooses who is told and where.
+
+@@ vault
+flow:
+  Pod service [client: service account] -> Vault [svc: auth policy engines] : login with k8s auth | The pod proves its identity with its Kubernetes service account token.
+  Vault -> Pod service : token with TTL 1h | Vault returns a token with policies and a TTL. The service uses the token for the next calls.
+  Pod service -> Vault : read database creds | Vault checks the policy for this path and capability, then asks the database secrets engine.
+  Vault -> Postgres [db: app database] : CREATE ROLE | The database engine creates a new role for this request. The service never sees a shared password.
+  Vault -> Pod service : creds + lease | The reply holds the secret and a lease with a TTL and a max TTL.
+  Pod service -> Postgres : connect | The service connects with the short-lived role.
+  Vault ~> Audit log [log: every request] : audit entry | Audit devices log every request.
+  Vault -> Raft storage [store: ciphertext only] : encrypted write | Everything goes through the barrier. Storage holds only ciphertext, so a stolen backup gives an attacker nothing useful.
+
+@@ haproxy
+flow:
+  Clients [client: cli A B C] -> HAProxy [lb: frontend :443] : HTTPS request | One event loop per thread handles the connection. TLS ends here, then an ACL on path /api picks backend api.
+  HAProxy -x> Clients : 429 rate over 20 | A stick table counts requests per IP over 10 s. When the rate is above 20, HAProxy denies the request.
+  HAProxy -> api-1 [svc: UP], api-2 [svc: UP] : leastconn | The backend sends the request to the server with the fewest connections, up to maxconn 100 per server. Extra requests wait in a queue.
+  HAProxy ~> api-1, api-2, api-3 [svc: health checked] : health check every 2 s | HAProxy checks every server in the background. The server is marked DOWN after 3 failures and UP after 2 successes.
+  HAProxy -x> api-3 : check failed | The third server fails its checks, so HAProxy stops sending it traffic.
+  * api-3: DOWN | The server is out of the pool until it passes 2 checks. The other servers take its load.
+
+@@ lambda
+flow:
+  Event source [client: HTTP S3 or queue] -> Front end [gateway: auth and config] : invoke | The front end authenticates the request and checks the function configuration.
+  Front end -> Placement service [svc: warm env list] : find idle env? | The placement service tracks the idle environments of this function version. If one exists, this is a warm start.
+  Placement service -> Worker host [svc: local manager] : no idle env: start | With no idle environment, the service picks a host with free capacity. This is the cold start path.
+  Worker host -> MicroVM [worker: runtime and handler] : start + init code | The host starts a Firecracker micro-VM, mounts the code, starts the runtime and runs your initialization code.
+  Placement service -> Front end : environment ready | The service sends back the host and the slot that will run the request.
+  Front end -> MicroVM : event | Only now is the handler called. One environment runs one request at a time in standard mode.
+
+@@ cloudflare
+flow:
+  Client [client: user in Bengaluru] -> Edge [cdn: nearest city] : TLS over anycast | Every city announces the same IP ranges with BGP. Routers pick a path, so the user reaches a near city.
+  Edge -> Worker [worker: V8 isolate] : after DDoS and WAF | Kernel filters, TLS, rate limits, WAF and bot score run first. Then your Worker code runs in a V8 isolate.
+  Edge -> Client : cache hit | When the cache has the object, the edge answers at once. This takes a few ms.
+  Edge -> Upper cache [cdn: regional tier] : cache miss | On a miss, the edge asks a regional upper-tier cache before it goes to the origin.
+  Upper cache -> Origin [svc: Virginia] : fetch on warm connection | The origin is far away, about 230 ms RTT from India. A warm, reused connection avoids a new handshake.
+
+@@ kafka-streams
+flow:
+  Input topic [topic: 4 partitions] -> Instance A [worker: task0 task1 RocksDB], Instance B [worker: task2 task3 RocksDB] : read partitions | One task owns one partition and its state. Threads in the instances run the tasks.
+  Instance A, Instance B -> Changelog [topic: compacted] : state store updates | Each change to a state store is also written to a compacted changelog topic.
+  Changelog ~> Standby [worker: standby copy] : replay changes | A standby copy reads the changelog, so another instance can take over a task with warm state.
+  Instance A, Instance B -> Output topic [topic: results] : transaction | The output records, the changelog writes and the input offsets are committed in one transaction.
+  Instance A -> Repartition topic [topic: after selectKey] : new key | When the key changes, the records go through a repartition topic to the next sub-topology.
+
+@@ pulsar
+flow:
+  Producer [client: app] -> Broker A [svc: owns topic-p0] : send message | One broker owns the partition at a time. It is the single writer for it.
+  Broker A -> Bookie 1 [store: journal], Bookie 2 [store: journal], Bookie 3 [store: journal] : entry to Qw = 3 | The broker sends the entry to all bookies of the ledger in parallel. Each bookie appends it to its journal and syncs the disk.
+  Bookie 1, Bookie 2 -> Broker A : ack (Qa = 2) | Two acknowledgements are enough. Latency comes from the second-fastest bookie, not the slowest.
+  Broker A -> Producer : ack | The broker acknowledges the producer after Qa acknowledgements.
+  Bookie 3 ~> Broker A : late ack | The third bookie finishes in the background.
+  Broker A ~> Metadata [db: ZooKeeper etcd or Oxia] : ledger list | The metadata store holds the ledger list, ownership, cursors and policies of the topic.
+  Bookie 1 ~> Object storage [store: S3 or GCS] : offload old ledgers | Old ledgers move to object storage. This is tiered storage.
+
+@@ rabbitmq
+flow:
+  Producer [client: app] -> Exchange [topic: type topic] : order.eu.created | The producer publishes to an exchange with a routing key. The exchange compares the key with its bindings.
+  Exchange -> Queue A [queue: order.*.created] : binding match | The key matches the first binding, so this queue gets a copy of the message.
+  + Exchange -> Queue B [queue: order.#] : binding match
+  Queue A -> Worker [worker: prefetch 3] : push to consumer | The broker pushes messages to the consumer, up to the prefetch limit. Unacked messages stay in the queue.
+  Worker -> Queue A : ack | After the work is done, the consumer sends an ack and the queue removes the message.
+  Worker -x> Queue A : nack or consumer dies | The message is put back in the queue and will be delivered again.
+  Queue A ~> DLX [queue: dead letters] : rejected or expired | Messages that are rejected, expired or over the delivery limit go to a dead letter exchange.
+
+@@ kinesis
+flow:
+  Producer [client: SDK KPL agents] -> Shard 0 [stream: 1 of 4 shards] : PutRecords + key | Kinesis hashes the partition key with MD5 to 128 bits. The shard that owns that hash range takes the record.
+  Shard 0 -> Storage [store: 3 AZ copies] : write sequence number | The shard assigns the next sequence number and writes the record in three Availability Zones.
+  Shard 0 -> Producer : success | Only after the write to three zones does the call return success. The same key always lands on the same shard, in order.
+  Shard 0 -> KCL app [worker: leases in DynamoDB] : shared polling | Consumers share 2 MB/s per shard. The KCL app keeps its leases in DynamoDB.
+  Shard 0 -> Flink [worker: enhanced fan-out] : 2 MB/s per consumer | Enhanced fan-out gives each consumer its own 2 MB/s from the shard.
+  Shard 0 -> Lambda [worker: event source mapping] : batch of records | An event source mapping calls a Lambda function with the records.
+  * Shard 0: split into 2 children | A split gives each child half of the hash range. The parent stays readable until its data expires.

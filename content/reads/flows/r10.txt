@@ -1,0 +1,89 @@
+# Batch r10: architecture flows for deep reads
+# skip rnn: unrolled network and gate formulas, not parts that send messages
+# skip objdetect: one model pipeline plus an overlap picture
+# skip anomaly: table of model types, a funnel of numbers
+# skip physsim: stages of one loop inside one program
+# skip websocket: only two parties, a message sequence plus a frame header
+# skip callstack: memory layout of a stack frame
+# skip vonneumann: memory and CPU register layout
+# skip sat: algorithm loop inside one solver
+# skip modelcheck: state graphs and automata
+# skip overlaynet: packet header layout
+# skip ntp: timestamp timeline between two clocks
+# skip coroutines: state machine and one-thread loop
+# skip oop: object and vtable memory layout
+# skip dcnet: network topology, a graph of links
+# skip lexing: automaton of states
+# skip closures: stack and heap memory picture
+# skip dispatch: memory layout of objects and vtables
+# skip csp: search tree and constraint formulas
+# skip compressalgo: stages inside one codec plus a tree
+
+@@ archstyles
+flow:
+  REST adapter [gateway: inbound adapter] -> Domain core [svc: rules and no I/O] : PlaceOrder | An inbound adapter calls the inbound port PlaceOrder. The core owns this port and defines it in its own language.
+  Kafka consumer [worker: inbound adapter] -> Domain core : PlaceOrder | A second adapter uses the same port, so a new way to send input does not change the business rules.
+  Domain core -> SQL adapter [db: outbound adapter] : OrderRepo | The core calls its outbound port OrderRepo. The SQL adapter turns the call into a query.
+  Domain core ~> Event publisher [topic: outbound adapter] : OrderPlaced | The core also publishes an event through a second outbound port. Any interested consumer can read it later.
+
+@@ connpool
+flow:
+  App instances [client: 40 pools of 20] -> PgBouncer [gateway: transaction mode] : borrow connection | 40 app instances with 20 clients each make 800 clients. PgBouncer accepts them all with little memory.
+  PgBouncer -> PostgreSQL [db: 30 real connections] : BEGIN ... COMMIT | PgBouncer binds one of 30 real server connections to a client only for the length of a transaction.
+  PostgreSQL -> PgBouncer : result | PostgreSQL runs one OS process per connection, so keeping the count near 30 to 50 on 16 cores helps throughput.
+  PgBouncer -> App instances : release | After COMMIT the server connection goes back to the pool and the next waiting client can use it.
+  PgBouncer -> Wait queue [queue: when all busy] : no free connection | When all server connections are busy, the caller waits in a queue until one is released.
+  Wait queue -x> App instances : timeout error | If the wait runs out, the caller gets an error at once (fail fast) and does not pile up.
+
+@@ ddd
+flow:
+  Sales and Orders [svc: Campaign = contract] -> Delivery [svc: Campaign = line items] : CampaignBooked | Sales publishes its language as an event. Delivery reads it and builds line items, pacing and targeting.
+  Sales and Orders -> Billing [svc: Campaign = invoice line] : InvoiceRequested | The same word "Campaign" means an invoice line in Billing. Each context keeps its own model.
+  Delivery -> Measurement [svc: Campaign = report dimension] : ImpressionServed | Delivery sends an event for each impression. In Measurement a campaign is only a reporting dimension.
+  Measurement -> Billing : totals via ACL | An anti-corruption layer (ACL) translates Measurement terms into Billing terms, so one model does not leak into the other.
+
+@@ crawling
+flow:
+  URL frontier [queue: priority and per host] -> Fetcher [worker: robots.txt and DNS] : next allowed host | Front queues order URLs by priority. Back queues keep one queue per host with a next allowed time.
+  Fetcher -> Web host [ext: remote site] : GET | The fetcher checks robots.txt, resolves DNS and sends an HTTP request with a clear user agent.
+  Web host -x> Fetcher : 429 too many requests | The site asks the crawler to slow down. The frontier then waits before that host is used again.
+  Fetcher -> Content-seen [cache: hash SimHash MinHash] : page body | An exact hash finds copies. SimHash or MinHash with LSH finds near copies, so duplicates are dropped before indexing.
+  Content-seen -> Page store [store: to store and index] : new page | Only new content is written. Downstream jobs build the search index from these files.
+  Fetcher -> Parser [worker: links and text] : HTML | The parser extracts links from the page and makes each one canonical, so one page does not have many addresses.
+  Parser -> URL-seen [cache: Bloom filter and disk] : canonical URL | A Bloom filter at 10 bits per URL needs about 12 GB for 10 billion URLs. A false positive only skips a new URL.
+  URL-seen ~> URL frontier : new URLs | Only unseen URLs go back to the frontier, and the loop continues.
+
+@@ ipc
+flow:
+  Proc A [svc: writer] -> Pipe buffer [queue: kernel ring 64 KiB] : write() copy 1 | A pipe is a ring buffer in the kernel. The writer copies bytes into it and blocks when it is full.
+  Pipe buffer -> Proc B [svc: reader] : read() copy 2 | The reader copies bytes out and blocks when the pipe is empty. Each byte is copied twice.
+  Proc A ~> Shared frames [store: same RAM frames] : store | With shared memory two page tables point to the same physical frames, so nothing is copied.
+  Shared frames ~> Proc B : load | Shared memory is fast, but A and B must synchronise themselves.
+  Proc X [svc: sender] -> Kernel [svc: marks pending] : kill(B SIGTERM) | For a signal, the kernel only marks the signal as pending on B.
+  Kernel -> Proc B : handler runs | When B returns to user mode its handler runs, then sigreturn lets B continue.
+
+@@ fuzzing
+flow:
+  Corpus [queue: inputs] -> Fuzzer [worker: mutate] : pick input I | The fuzzer picks an input from the queue and mutates it: flips bits, adds small numbers, splices two inputs.
+  Fuzzer -> Target [svc: program with edge counts] : run input I' | The compiler put a small counter at every branch, so each run records which edges it took.
+  Target -> Coverage bitmap [store: 64 KiB in AFL] : edges taken | Each run updates a shared bitmap that records which edges were taken and roughly how many times.
+  Coverage bitmap -> Corpus : new edge: keep I' | If the run took an edge never seen before, I' is saved in the queue. If not, it is thrown away.
+  Target -x> Fuzzer : crash or sanitizer report | A crash, failed assertion or sanitizer report is saved as a file, so you can replay the failing input exactly.
+
+@@ signals
+flow:
+  Parent [svc: pid 100] -> Kernel [svc: fork and signals] : fork() | The kernel copies page tables and marks pages read-only (copy on write), so the copy is cheap.
+  Kernel -> Child [svc: pid 101] : returns 0 | The child sees 0 from fork. The parent sees 101. The child sets up files with dup2() and close.
+  Child -> Kernel : exec("ls") | The child replaces its program image with ls, runs it, and then calls exit(0).
+  Kernel -> Process table [db: exit status kept] : child ended | The exit status stays in the process table. The child is a zombie until the parent reaps it.
+  Kernel -> Parent : SIGCHLD | The kernel tells the parent that the child ended, and the parent can now collect the status.
+  Parent -> Kernel : waitpid(101) | waitpid returns the exit status and the kernel frees the process table entry.
+
+@@ linking
+flow:
+  Compiler [worker: cc] -> Linker [worker: resolve and relocate] : main.o and add.o | Each object file lists symbols it defines (T) and needs (U). Call sites carry relocations to fix later.
+  libm.a [store: static library] -> Linker : needed members only | For a static library the linker copies in only the archive members that are needed.
+  libc.so.6 [store: shared library] ~> Linker : name recorded | A shared library is not copied. Only its name is recorded as DT_NEEDED in the output.
+  Linker -> App file [store: ELF with PT_INTERP] : write executable | The ELF file names the dynamic loader ld-linux.so and has 4 PT_LOAD segments.
+  App file -> Kernel [svc: execve] : execve | The kernel maps the segments with mmap and also maps ld.so.
+  Kernel -> ld.so [worker: dynamic loader] : start | ld.so maps libc.so.6, fills the GOT, runs init code, and then jumps to _start and main.

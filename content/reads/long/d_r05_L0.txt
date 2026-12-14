@@ -380,6 +380,12 @@ diagram:
      changelog topic (compacted) <--- standby copies read it
           |
    key change (selectKey) --> repartition topic --> next sub-topology
+flow:
+  Input topic [topic: 4 partitions] -> Instance A [worker: task0 task1 RocksDB], Instance B [worker: task2 task3 RocksDB] : read partitions | One task owns one partition and its state. Threads in the instances run the tasks.
+  Instance A, Instance B -> Changelog [topic: compacted] : state store updates | Each change to a state store is also written to a compacted changelog topic.
+  Changelog ~> Standby [worker: standby copy] : replay changes | A standby copy reads the changelog, so another instance can take over a task with warm state.
+  Instance A, Instance B -> Output topic [topic: results] : transaction | The output records, the changelog writes and the input offsets are committed in one transaction.
+  Instance A -> Repartition topic [topic: after selectKey] : new key | When the key changes, the records go through a repartition topic to the next sub-topology.
 example: Count page views per user per hour, then join with a user table.
 Input topic "views" has 6 partitions, keyed by user id. The topology is groupByKey, windowedBy(1 hour, grace 10 minutes), count. That creates 6 tasks. Start 3 instances: each runs 2 tasks. Start a 4th: after the rebalance, the tasks split 2, 2, 1, 1. A 7th instance would sit idle, because there are only 6 tasks.
 Suppose the app holds 60 million active (user, window) keys at roughly 100 bytes each: 6 GB of RocksDB state in all, or 1 GB per task. A task's changelog holds about 1 GB, too. If an instance fails and its two tasks move to another instance without standbys, that instance reads 2 GB from the changelog. At an effective 100 MB/s, this takes about 20 seconds before it can process those partitions, and the lag of those partitions grows meanwhile. With one standby replica per task, the standby is a few seconds behind, so the pause is a few seconds. Standbys cost extra disk and network for every state update, so they double storage for the protected tasks.
@@ -540,6 +546,14 @@ diagram:
     topic -> ledger list, ownership, cursors, policies
 
   topic-p0 = [ledger 17 closed] [ledger 21 closed] [ledger 25 open]
+flow:
+  Producer [client: app] -> Broker A [svc: owns topic-p0] : send message | One broker owns the partition at a time. It is the single writer for it.
+  Broker A -> Bookie 1 [store: journal], Bookie 2 [store: journal], Bookie 3 [store: journal] : entry to Qw = 3 | The broker sends the entry to all bookies of the ledger in parallel. Each bookie appends it to its journal and syncs the disk.
+  Bookie 1, Bookie 2 -> Broker A : ack (Qa = 2) | Two acknowledgements are enough. Latency comes from the second-fastest bookie, not the slowest.
+  Broker A -> Producer : ack | The broker acknowledges the producer after Qa acknowledgements.
+  Bookie 3 ~> Broker A : late ack | The third bookie finishes in the background.
+  Broker A ~> Metadata [db: ZooKeeper etcd or Oxia] : ledger list | The metadata store holds the ledger list, ownership, cursors and policies of the topic.
+  Bookie 1 ~> Object storage [store: S3 or GCS] : offload old ledgers | Old ledgers move to object storage. This is tiered storage.
 example: A topic partition with E=3, Qw=3, Qa=2. A producer sends a 1 KB message. Broker A sends it to bookies 1, 2 and 3. Bookie 1 and bookie 3 write it to their journals and reply after 1 ms. The broker has Qa=2 confirmations and acknowledges the producer after about 1 to 2 ms (plus network). Bookie 2 is slow (a disk stall of 50 ms), but the producer never waits for it. This is why the ack quorum is lower than the write quorum: the tail latency of one slow node is hidden.
 Failure: bookie 3 crashes. Broker A's next write to ledger 25 fails to reach it. The broker closes ledger 25 at the last confirmed entry (say entry 90,000) and opens ledger 26 on bookies 1, 2 and 4. The producer sees at most a short pause of tens to hundreds of milliseconds. The old entries of ledger 25 are now under-replicated (two copies), and a background process copies the missing fragments to a new bookie. No operator action is needed, and no partition is "offline".
 Storage arithmetic: ingest is 100 MB/s. With Qw=3, the bookies in total receive 300 MB/s. Per day this is 100 MB/s x 86,400 s = 8.64 TB of unique data, or 25.9 TB stored with three copies. Keeping seven days on bookies costs 60.5 TB unique, 181 TB with copies. With tiered storage, keep one day on bookies (25.9 TB with copies) and offload the other six days (52 TB unique) to S3, which stores its own durable copies. Offloaded data is read more slowly, so replays of old data take longer than from bookies, but the bookie cluster is about seven times smaller.
@@ -697,6 +711,14 @@ diagram:
                                         |  ack      -> deleted
                                         |  nack/die -> requeued
    dead letters (rejected, expired, delivery limit) -> DLX
+flow:
+  Producer [client: app] -> Exchange [topic: type topic] : order.eu.created | The producer publishes to an exchange with a routing key. The exchange compares the key with its bindings.
+  Exchange -> Queue A [queue: order.*.created] : binding match | The key matches the first binding, so this queue gets a copy of the message.
+  + Exchange -> Queue B [queue: order.#] : binding match
+  Queue A -> Worker [worker: prefetch 3] : push to consumer | The broker pushes messages to the consumer, up to the prefetch limit. Unacked messages stay in the queue.
+  Worker -> Queue A : ack | After the work is done, the consumer sends an ack and the queue removes the message.
+  Worker -x> Queue A : nack or consumer dies | The message is put back in the queue and will be delivered again.
+  Queue A ~> DLX [queue: dead letters] : rejected or expired | Messages that are rejected, expired or over the delivery limit go to a dead letter exchange.
 example: An online shop publishes order events to a topic exchange called "orders". Three queues are bound: "billing" with key "order.*.paid", "eu-ship" with key "order.eu.*", and "audit" with key "order.#". The message with key "order.eu.paid" matches all three bindings and is copied into each queue. The message "order.us.created" matches only "audit". The key "order.eu.paid.refund" has four words, so neither "order.*.paid" nor "order.eu.*" matches it (each allows exactly three words), and only "order.#" does. This is the whole routing logic.
 Now consumer behaviour. The "billing" queue has 3 workers, prefetch 5, each message takes about 20 ms. Workers do not poll; the broker pushes up to 5 unacknowledged messages to each. Worker 2 receives messages 11 to 15, finishes 11, 12 and 13 and sends acks for them, then crashes while processing 14. The broker sees the connection close, and requeues 14 and 15 for other workers, flagged redelivered. No message is lost. If worker 2 had processed 14 completely but crashed before acking, the work would be done twice, and the billing code must be idempotent, for example by keying on the order id in the database.
 Prefetch arithmetic: the round trip between broker and worker is 1 ms and the work takes 5 ms. With prefetch 1, a worker needs the ack to travel and the next message to arrive before it can start: about 5 + 1 = 6 ms per message, or 167 messages per second. With prefetch 20, the next messages are already waiting, so the worker is busy all the time: 1 / 0.005 = 200 messages per second, 20 percent more. But if work takes 2 seconds, prefetch 20 lets one worker hold 20 messages (40 seconds of work) while other workers are idle, so a small prefetch is better for long jobs.
@@ -779,6 +801,14 @@ diagram:
 
   split shard-1 -> two children, each with half of its hash range
   (the parent stays readable until its data expires)
+flow:
+  Producer [client: SDK KPL agents] -> Shard 0 [stream: 1 of 4 shards] : PutRecords + key | Kinesis hashes the partition key with MD5 to 128 bits. The shard that owns that hash range takes the record.
+  Shard 0 -> Storage [store: 3 AZ copies] : write sequence number | The shard assigns the next sequence number and writes the record in three Availability Zones.
+  Shard 0 -> Producer : success | Only after the write to three zones does the call return success. The same key always lands on the same shard, in order.
+  Shard 0 -> KCL app [worker: leases in DynamoDB] : shared polling | Consumers share 2 MB/s per shard. The KCL app keeps its leases in DynamoDB.
+  Shard 0 -> Flink [worker: enhanced fan-out] : 2 MB/s per consumer | Enhanced fan-out gives each consumer its own 2 MB/s from the shard.
+  Shard 0 -> Lambda [worker: event source mapping] : batch of records | An event source mapping calls a Lambda function with the records.
+  * Shard 0: split into 2 children | A split gives each child half of the hash range. The parent stays readable until its data expires.
 example: You ingest app events: 5,000 records per second, each 2 KB. Write rate is 5,000 x 2 KB = 10 MB/s. Per shard you can do 1 MB/s or 1,000 records/s: by bytes you need 10 shards; by record count you need 5. The tighter limit wins, so 10 shards, and you would keep headroom of, say, 20 to 30 percent and choose 13 shards. Reading capacity is 2 MB/s per shard, so 13 shards offer 26 MB/s in total, with polling.
 Now add consumers. Your stream feeds three applications: real-time analytics, a fraud detector and a Firehose delivery to S3. With the classic shared read, each application needs 10 MB/s, so three need 30 MB/s, which exceeds the 26 MB/s the 13 shards can serve. Some calls would be throttled and the consumers would fall behind. With enhanced fan-out, each registered consumer gets its own 2 MB/s per shard, so each can read the full 10 MB/s without competing. The cost is a per-consumer-shard-hour fee and a per-GB fee for the data retrieved.
 Hot key: the partition key is the user id, and one test account sends 3 MB/s. All its records hash to one shard, whose limit is 1 MB/s, so that shard throttles while the others are idle. Adding shards does not help, because the hash of that key always lands in one shard. The fix is to add a suffix to the key (for example user id + a random number from 0 to 3) so the traffic spreads over four shards, at the price of losing order across the suffixes for that user.

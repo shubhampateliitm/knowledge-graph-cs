@@ -223,6 +223,14 @@ diagram:
          (LSN 080)              redo only if page LSN < record LSN
                                 T7 has a COMMIT record -> keep
                                 T8 has none -> invisible or undone
+flow:
+  Client [client: transaction T7] -> Buffers [cache: shared buffers] : update pages A and B | The pages change in memory only. Their page LSNs are 100 and 180.
+  Buffers -> WAL [log: WAL on disk] : append LSN 100 and 180 | The log records go to the log first.
+  Client -> WAL : COMMIT T7 | At commit, the log is flushed with fsync up to LSN 200.
+  WAL -> Client : OK | Only after the flush does the client get OK. The data pages are not written yet.
+  Buffers ~> Table files [store: table files] : write pages later | A page may be written only after the WAL up to its page LSN is durable.
+  * Table files: crash | After a crash, recovery starts at the last checkpoint, LSN 080, and replays the log.
+  WAL -> Table files : redo if page LSN is lower | Redo skips a record when the page already has a higher LSN. T7 has a COMMIT record and is kept. T8 has none.
 mistakes: People often think a successful write() means the data is on disk. It means the data is in the kernel's page cache, which is lost on a power cut. Durability needs fsync, fdatasync or O_DSYNC, and even O_DIRECT is not enough on its own, because it bypasses the page cache but not the drive's volatile cache.
 People often think write-ahead logging halves write performance because everything is written twice. The log write is small and sequential, and the data pages are written later in bulk: a hot page changed a thousand times between checkpoints is written once, not a thousand times. Without the log, every commit would have to force its scattered data pages to disk, which costs far more.
 People often treat fsync = off as a stronger version of a speed setting. It can corrupt the database after an operating-system crash or power loss, because pages may reach disk before the log that describes them. PostgreSQL's synchronous_commit = off is the safe alternative: after a crash it may lose commits from the last moments (at most three times wal_writer_delay, 600 ms by default), but the database stays consistent.
@@ -269,6 +277,14 @@ diagram:
   | data block | data block |  ...   | filter| index | footer |
   |  ~4 KB     |  ~4 KB     |        | block | block |        |
   +------------+------------+--------+-------+-------+--------+
+flow:
+  Client [client: application] -> WAL [log: WAL] : put(k v) | The write is appended to the log with fsync first, so a crash does not lose it.
+  Client -> Memtable [cache: skip list in memory] : put(k v) | The write also goes to the memtable, which is sorted and fast.
+  Memtable ~> L0 [store: L0 SST files] : flush at 64 MB | A full memtable becomes a new sorted file in L0. L0 files can overlap.
+  L0 ~> Levels [store: L1 to L4] : compaction k-way merge | Compaction merges files into the next level without overlap. L1 holds 256 MB and each level is 10 times larger.
+  Client -> Memtable : Get(k) | A read looks in the active memtable first, then in the immutable memtables.
+  Client -> L0 : Get(k) | Then it checks the L0 files, newest first.
+  Client -> Levels : Get(k) | Then one file per level, and the Bloom filter is checked first.
 mistakes: People often think an LSM tree is always faster than a B-tree for writes. A burst of writes is fast because it only fills the memtable, but over hours the device must also absorb compaction, which rewrites each byte 10–30 times under leveled compaction. Sustained write throughput is set by how fast compaction can keep up, and on a device that is already busy it can fall to B-tree levels or below.
 People often think Bloom filters make range scans cheap. A Bloom filter answers "is this exact key here?", so it helps point lookups only. A range scan has to open an iterator in the memtable and in every level and merge them, whatever the filters say; only prefix filters, built for keys that share a prefix, help seeks to a prefix.
 People often think the WAL is optional because SSTables are on disk. Until a flush, the newest writes exist only in the memtable, and without the WAL a crash loses them. Systems that turn the WAL off do so because they have another recovery path: Flink, for example, runs its RocksDB state without a WAL and recovers from its own checkpoints instead.

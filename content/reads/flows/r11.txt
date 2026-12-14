@@ -1,0 +1,182 @@
+# Batch r11: architecture flows for deep reads
+# skip cellular: radio grid and handover timeline; the box diagram is mostly a resource map
+# skip ilp: branch and bound search tree
+# skip linkedlist: pointer layout of nodes
+# skip pruning: weight matrices and a stage pipeline, no messages between parts
+# skip itp: layers of one tool, a stack more than a message flow
+# skip adfraud: stack of check layers in one pipeline
+# skip mmm: formula chain and response curve
+# skip hhresolution: device and IP graph with scoring steps
+# skip userembed: model structure and vector picture
+# skip agentskills: one agent loading levels of files, not message passing between parts
+# skip ontologylearning: stages of one pipeline, not parts that talk to each other
+
+@@ cellarch
+flow:
+  Customers [client: customers A to Z] -> Cell router [gateway: key to cell table] : request + customer ID | The router reads the partition key and finds the one cell that owns this customer.
+  Cell router -> Cell 1 [svc: app queues cache] : customers A to F | The request goes to the owning cell. This cell has its own compute, queues and cache.
+  Cell 1 -> Cell 1 database [db: own data only] : read and write | All data for this customer sits in the cell, so no call to another cell is needed.
+  Cell router -> Cell 2 [svc: app queues cache] : customers G to M | Other customers go to other cells. There are no calls between cells on the request path.
+  Release [worker: deploy waves] ~> Cell 1 : wave 1 build | Deploys go cell by cell. Wave 1 reaches cell 1 first, and a bad build is rolled back at the first failure.
+  Cell 1 ~> Reports [lake: reports and search] : async export | Reports and search read from cells through a separate asynchronous path, so they stay out of the request path.
+  * Cell 2: failed | A failure in cell 2 hurts only its own customers. Customers in other cells keep working.
+
+@@ workloadattest
+flow:
+  SPIRE agent [worker: on each node] -> SPIRE server [svc: CA and entries] : cloud instance document | The agent proves which node it runs on. The server checks the evidence with the platform.
+  + SPIRE server -> SPIRE agent : agent SVID
+  Workload A [svc: no secret stored] -> SPIRE agent : connect to local socket | A process connects to the Workload API on a local Unix socket. It sends no secret.
+  * SPIRE agent: selectors collected | The agent asks the kernel who is calling. It collects selectors such as user, binary path and Kubernetes service account.
+  SPIRE agent -> SPIRE server : sign SVID for matched ID | The selectors match a registration entry, so the agent asks the server to sign an SVID for that SPIFFE ID.
+  SPIRE agent -> Workload A : X.509 SVID + trust bundle | The workload gets its certificate, private key and trust bundle. The default X.509 SVID lifetime is 1 hour.
+  Workload A -> Workload B [svc: no secret stored] : mutual TLS | Both sides show an SVID. Each side checks the chain to the trust bundle and the SPIFFE ID.
+  SPIRE agent ~> Workload A : renewed SVID | The agent renews the SVID before it expires and streams it to the workload, so no restart is needed.
+  Unknown process [svc: no matching entry] -x> SPIRE agent : connect | No registration entry matches the selectors, so the caller gets no identity.
+
+@@ modelrouting
+flow:
+  Client [client: app request] -> Router [gateway: rules and learned score] : prompt | The router uses task type, size and user tier, and a learned score for the chance that the weak model is enough.
+  Router -> Weak model [model: cheap and fast] : easy request | An easy request goes to the cheap and fast model.
+  Router -> Strong model [model: costly and best] : hard or unsure | Hard or unsure requests go to the strong model. It costs more but gives the best quality.
+  Weak model -> Verifier [worker: cascade variant] : weak answer | In the cascade variant, a verifier checks the weak answer. For example, the JSON parses or the tests pass.
+  Verifier -> Client : pass, answer returned | If the check passes, the cheap answer is returned and the strong model is never called.
+  Verifier -> Strong model : fail, escalate | If the check fails, the same request goes to the strong model. Hard requests are paid for twice.
+  Eval set [store: test prompts] ~> Router : cost-quality curve | Run every model on a test set, plot the curve and pick the threshold. Repeat when a model or price changes.
+
+@@ adstxt
+flow:
+  Player [client: CTV app] -> SSP A [svc: ssp-a.example] : ad request | SSP A writes the first schain node: its own domain, the publisher account 1234 and hp=1.
+  SSP A -> SSP B [svc: ssp-b.example] : schain with node 2 | SSP B appends its own node with sid 77 and passes the request on. It must not delete earlier nodes.
+  SSP B -> DSP [svc: buyer] : bid request, 2 nodes | The final bid request carries all nodes in order at source.schain.
+  Crawler [worker: background crawl] ~> Publisher files [store: app-ads.txt] : fetch file | A DSP cannot fetch files per request, so a background job crawls app-ads.txt and sellers.json files.
+  Crawler -> Lookup table [cache: in memory] : new snapshot | The crawl builds a lookup table keyed by publisher, seller domain and account ID. A batch job refreshes it every few hours.
+  DSP -> Lookup table : 2 or 3 hash lookups | Per request, the check is only a few hash lookups: is the line in app-ads.txt and is the seller in sellers.json.
+  DSP -x> SSP B : seller 77 not listed | The sellers.json of ssp-b.example does not list 77, so the DSP flags the request. The result is a signal, not always a hard no.
+
+@@ ctvmeasure
+flow:
+  Smart TV ACR [client: millions of TVs] -> Identity service [svc: device to household] : ad seen at time T | ACR events show which program or ad was on. The service ties each device to a household ID.
+  Ad server [svc: verified plays] -> Identity service : verified ad play | Ad server logs prove that the ad played. ACR is an independent second witness for the same exposure.
+  * Identity service: match is noisy | IP addresses change, and apartment buildings and mobile networks break the one-home rule, so treat any match rate as a weak claim.
+  Identity service -> Calibration [svc: weight and co-viewing] : household exposures | Census counts are biased, so they are scaled to match the panel.
+  Panel homes [client: 40k homes with people] -> Calibration : who was in the room | Only a panel sees who sits on the couch, so it supplies age, sex and the co-viewing adjustment.
+  Calibration -> Sketch store [db: HLL per campaign day] : household IDs | One HyperLogLog sketch per campaign, day and publisher counts distinct households with about 1% error.
+  Sketch store -> Reach report [svc: reach and frequency] : merge sketches | Sketches merge by taking the maximum of each register, so any slice gives its union reach.
+
+@@ distcounter
+flow:
+  Client [client: any service] -> Counter service [svc: counter API] : AddCount name +1 token | The write carries an idempotency token, so a retry after a timeout does not count twice.
+  Counter service -> Event log [log: by time bucket and id] : store event | The event is stored as a durable record. The call returns once the event is safe, without waiting for a rollup.
+  Counter service -> Rollup queue [queue: in memory by hash] : trigger with name only | The same counter always goes to the same queue by hash, and repeated triggers are merged.
+  Rollup queue -> Rollup job [worker: batch of counters] : batch of counters | A batch of counters is rolled up in parallel.
+  Rollup job -> Count store [db: total + lastRollupTs] : new total + checkpoint | The job sums events in the closed window and saves the new total with a checkpoint time.
+  Client -> Counter service : GetCount name | A read returns the last stored total and also sends a trigger, so a counter that is read often stays fresh.
+  + Counter service -> Count store : read total
+  + Counter service -> Rollup queue : trigger
+  Counter service -> Client : total, stale by seconds | The answer can be a few seconds old, which is fine for ad counts.
+  * Rollup queue: trigger lost | A crash of the in-memory queue can lose a trigger. The counter stays stale until someone reads it again.
+
+@@ dataabstraction
+flow:
+  Apps [client: Java and Python apps] -> Data Gateway [gateway: namespace profiles] : GetItems | Apps name a namespace, not a database. The gateway checks auth and limits and reads the namespace config.
+  Data Gateway -> EVCache [cache: reads in front] : read first | The cache is tried first. Only the gateway writes, so it can keep the cache correct.
+  Data Gateway -> Cassandra [db: id and key] : read on miss | On a miss the gateway falls back to Cassandra, where all items of one id sit together in key order.
+  Apps -> Data Gateway : PutItems + token | Each write carries an idempotency token, so a retry or a hedged request does not write twice.
+  Data Gateway -> Chunk store [store: big values] : chunks over 1 MiB | Large items are staged as chunks first. Then the metadata is committed, so a reader never sees half an item.
+  Data Gateway -> Cassandra : id key metadata | Small items and the metadata of large items go to Cassandra.
+  * Data Gateway: backend changed | The platform team can move a namespace to another store without app changes: write to both, copy, compare, then switch reads.
+
+@@ maestro
+flow:
+  User [client: SDK or UI] -> Maestro server [svc: workflow engine] : POST /api/v3/workflows | The user pushes a workflow definition. Each push creates a new version, and a trigger starts an instance.
+  Maestro server -> Spark job [worker: step runs here] : start step | The engine runs steps in DAG order but does not compute. It hands the work to Spark, a container or a pod.
+  Spark job -> Iceberg table [lake: data + change table] : write data files | The step writes the table. A change table keeps only references to the new data files.
+  Iceberg table -> Signal service [svc: event hand-off] : table X has new data | The signal tells other teams, who do not know this schedule, that new data exists.
+  Signal service -> Next workflow [svc: other team] : trigger start | The next workflow starts on the signal, not on a clock.
+  Next workflow -> Iceberg table : read only new files | It reads the change table and processes only the new files, with no lookback window.
+  Spark job -x> Maestro server : step failed | A failed step is retried by policy, or the user restarts from the failed step.
+
+@@ profilestore
+flow:
+  Spark job [worker: daily batch] -> Profile service [svc: merge and auth] : bulk upsert | The batch path writes full profiles or changed fields once a day or every few hours.
+  Flink consumer [worker: Kafka stream] -> Profile service : field updates | The stream path updates fast fields within seconds. A write with an older field version is dropped.
+  Profile service -> Profile table [db: traits segments counters] : write by household ID | The record is keyed by household ID. Each field has its own timestamp and owner.
+  Bidder [svc: bid request] -> Profile service : read by device ID | The bidder has about 100 ms in total, so the profile read gets a p99 of a few milliseconds.
+  Profile service -> Alias table [db: device to household] : dev:8f3a to hh:1204 | The alias table maps a device ID to its household ID first.
+  Profile service -> Profile table : read hh:1204 | One lookup returns the whole record, so the record stays small.
+  Profile service -x> Bidder : timeout, no profile | After a hard client timeout the bidder bids without the profile. Blocking the auction is worse.
+  Identity graph [svc: links devices] ~> Alias table : merge or split | Graph updates change the alias table, and the household profile is rebuilt from the event log.
+
+@@ aerospike
+flow:
+  Client [client: smart client] -> Node B [db: master of partition] : digest, partition 1,703 | The client hashes the key with RIPEMD-160 and uses 12 bits for the partition. Its map says node B is master.
+  * Node B: index found in RAM | The 64-byte index entry gives the device, block and offset of the record. No router or coordinator is used.
+  Node B -> NVMe SSD [store: raw device] : one random read | A read is one I/O to the exact block, so it is fast.
+  Node B -> NVMe SSD : 8 MiB sequential write | New record versions fill a write block in RAM. A full block goes to the SSD in one sequential write.
+  Node B -> Node D [db: replica on other rack] : replicate write | With replication factor 2, the client gets its answer only after the replica has the write.
+  Node B ~> NVMe SSD : defrag below 50% live | A block with less than 50% live records is copied into a new write block and freed.
+  Client -x> Node B : node stops answering | Heartbeats fail, and the remaining nodes agree on new members with a Paxos-based protocol.
+  * Node D: new master | The partition gets a new master and the client map updates. Clients keep working while data migrates.
+
+@@ subagents
+flow:
+  User [user: research task] -> Orchestrator [model: plan spawn merge] : task | The orchestrator keeps the plan and only short summaries in its context.
+  Orchestrator -> Sub A [worker: fresh context], Sub B [worker: fresh context], Sub C [worker: fresh context] : spawn with task text | Spawn calls run in the same step. A child sees only the task text, not the parent history.
+  Sub A -> Tools [svc: search and file tools] : about 10 calls | Each child runs its own search and read loop. It reads about 60k tokens.
+  + Sub B -> Tools : about 10 calls
+  + Sub C -> Tools : about 10 calls
+  Sub A -> Orchestrator : summary 1.5k tokens | Only the summary goes back up. The parent sees about 1.5k tokens for each 60k that the child read (40:1).
+  + Sub B -> Orchestrator : summary 1.5k tokens
+  + Sub C -> Orchestrator : summary 1.5k tokens
+  * Orchestrator: detail lost | The orchestrator merges summaries. Detail that is not in a summary is lost for good.
+  Orchestrator -> User : final answer | The user gets the merged result.
+
+@@ agentmemory
+flow:
+  Session 1 [svc: context window] -> Memory store [store: files vectors graph] : write short dated note | The write path extracts a short fact such as "Uses Postgres 17 since Nov 2026", checks for duplicates and saves it.
+  * Memory store: old note replaced | When a fact changes, the old note is replaced, so the store does not hold both Postgres 15 and Postgres 17.
+  Memory store -> Session 2 [svc: empty at start] : MEMORY.md index | Days later, a new session starts empty. The index file is always loaded at the start.
+  Session 2 -> Memory store : search top-k on demand | For a large store, the agent embeds the question and finds the nearest notes by cosine similarity.
+  Memory store -> Session 2 : top 3 to 10 notes | The best notes go into the prompt in a labelled block, so the model can tell notes from the user's words.
+  * Memory store: bad note planted | Notes return as text in the prompt, so a bad note acts like a bad instruction. Show users what is stored.
+
+@@ flink
+flow:
+  Kafka topic [topic: partitions p0 to p2] -> Source tasks [worker: one per partition] : records | Each source task reads one Kafka partition and passes records on.
+  Source tasks -> Window tasks [worker: keyed state in RocksDB] : keyBy campaign | Keys are hashed into key groups, so each key lives in exactly one window task.
+  Window tasks -> Sink [topic: Kafka transactions] : results in open txn | The sink writes results inside a Kafka transaction that stays open until a checkpoint completes.
+  JobManager [svc: coordinator] -> Source tasks : checkpoint barrier B5 | The JobManager injects a barrier. It flows with the records and divides them into before and after.
+  Window tasks -> Checkpoint store [store: S3] : snapshot state | B5 arrived on all inputs, so the task snapshots state asynchronously. Only new SST files are uploaded.
+  Window tasks -> JobManager : ack B5 | When every task has acked B5, checkpoint 5 is complete.
+  JobManager -> Sink : commit txn, checkpoint 5 | The sink commits its Kafka transaction, so results become visible only for completed checkpoints.
+  * Source tasks: replay after failure | Records after the last completed checkpoint are processed again. The effect on state and on the sink is exactly-once.
+
+@@ spark
+flow:
+  Query code [client: SQL or DataFrame] -> Driver [svc: Catalyst and scheduler] : query | Catalyst makes the physical plan. The driver cuts it into stages at every shuffle.
+  Driver -> Map tasks [worker: scan filter partial agg] : stage 1 tasks | One task per partition runs on a free executor core. The driver waits briefly for a core near the data.
+  Map tasks -> Shuffle files [store: local disk by key] : blocks 0 to R-1 | Each map task writes its output to local disk, split by key for every reducer.
+  Driver -> Reduce tasks [worker: final aggregate] : stage 2 tasks | A stage starts only when the stages it depends on have finished.
+  Reduce tasks -> Shuffle files : fetch from every map | Each reducer fetches its part from every map task. That makes M times R blocks.
+  Map tasks -x> Shuffle files : executor lost | The files of a lost executor are gone. Lineage tells Spark to rerun only the tasks that made them.
+
+@@ databricks
+flow:
+  Data team [user: runs jobs and SQL] -> Control plane [svc: UI notebooks jobs] : run job | The control plane is run by Databricks. It holds the UI, the notebooks and the job scheduler.
+  Control plane -> Classic compute [worker: VMs in your VPC] : launch VMs | Classic compute runs in the customer cloud through a cross-account role. A new cluster needs several minutes.
+  Control plane -> Serverless compute [worker: Databricks account] : start from warm pool | Serverless machines are already running in a pool, so a job starts in seconds.
+  Classic compute -> Unity Catalog [svc: grants and lineage] : which table? | The engine asks Unity Catalog before it reads a table. The service checks the grants of the user.
+  Unity Catalog -> Classic compute : short-lived credentials | If the grants pass, compute gets temporary credentials limited to that table's storage path.
+  Classic compute -> Object storage [store: Delta and Parquet] : read with temp creds | Data stays in the customer's own bucket in open Delta format.
+  Serverless compute -> Object storage : read and write | Serverless compute reads the same tables in the same way.
+  Unity Catalog -x> Serverless compute : no grant, no credentials | A user without privileges gets no credentials, so the compute cannot read that table.
+
+@@ aamp
+flow:
+  Buyer agent [agent: portfolio manager] -> Agent registry [db: who can do what] : find seller agent | During planning, the buyer agent looks up which seller agents exist and what they can do.
+  Buyer agent -> Seller agent [agent: publisher side] : MCP or A2A request | The two agents talk over MCP or A2A, in minutes to days, not milliseconds.
+  Seller agent -> Deal API [svc: OpenDirect deals] : create deal | The agreed deal becomes a deal or order record that the exchange can use at bid time.
+  Deal API -> Exchange [gateway: SSP host] : deal terms | At bid time the exchange receives an OpenRTB BidRequest with an audience embedding.
+  Exchange -> ARTF container [worker: agent service] : GetMutations(req) | The exchange asks the container for changes to the request. With tmax 200 ms, this call may get only about 20 ms.
+  ARTF container -> Exchange : mutations | The exchange, as the host, applies or rejects each mutation before it calls the bidders.
+  Exchange -> Bidders [ext: DSPs] : BidRequest | The bidders get the request and must answer within tmax.

@@ -1,0 +1,148 @@
+# Batch r9: architecture flows for deep reads
+# skip wsc: layers of a building and a network, a stack with no messages
+# skip spatialidx: bit layout and grid cells, no messages
+# skip mlp: neural network math, weights and a curve
+# skip raster: one pipeline of GPU stages, no separate parts with messages
+# skip designpatterns: class diagrams
+# skip tee: two parties and a memory layout, hard to show as parts
+# skip raytracing: a ray and a tree of boxes
+# skip kalman: one estimator loop with a formula
+# skip pid: one control loop with a formula
+# skip profiling: a flame graph and stack samples, no parts with messages
+@@ robotics
+flow:
+  Sensors [worker: camera lidar IMU] -> State estimator [model: Kalman or particle] : raw readings | Sensors run at different rates: camera 30 Hz, lidar 10 Hz, IMU 500 Hz, encoders 100 Hz, GPS 5 Hz. The estimator fuses them.
+  State estimator -> Task planner [svc: 0.1-1 Hz] : pose + map + objects | The estimator gives one picture of the robot and the world. The task planner decides what to do next, slowly.
+  Task planner -> Motion planner [svc: route and motion] : goal | The motion planner turns the task into a route and a path through space.
+  Motion planner -> Controller [worker: PID or MPC] : trajectory (10 Hz) | The trajectory is a list of positions to follow, sent ten times each second.
+  Controller -> Motors [ext: actuators] : torque (1 kHz) | The controller sends torque commands a thousand times each second, the fastest loop in the stack.
+  Motors ~> State estimator : feedback | The motors move the robot in the world. New sensor data and feedback return to the estimator, so the loop closes.
+  Safety layer [svc: limits and watchdog] -x> Motors : emergency stop | An independent safety layer checks limits and a watchdog. It can stop the motors without asking the planners.
+@@ mobilearch
+flow:
+  UI [client: app screens] -> Local DB [db: SQLite source of truth] : save message + outbox row | The user taps send. The app writes to the local database first, so the screen shows the message at once.
+  Local DB -> UI : observe (Flow or Combine) | The screens only watch the local database. They never wait for the network.
+  Local DB -> Sync worker [worker: WorkManager or BGTask] : drain outbox in order | A background worker takes outbox rows in order and sends them to the server.
+  Sync worker -> Server API [svc: sync API] : POST /messages | The request carries an Idempotency-Key uuid, so the server can accept a repeated send safely.
+  Sync worker -x> Server API : POST fails | The call fails, so the worker retries after 1 s, 2 s, 4 s and so on, each time multiplied by a random factor.
+  Server API ~> Push [ext: APNs or FCM] : push hint | When the app is closed, the server sends a small push message. It only tells the app to sync.
+  Push ~> Sync worker : wake up | The push wakes the sync worker. While the app is open, a WebSocket or SSE brings live changes instead.
+  Sync worker -> Server API : GET /changes?cursor=abc | The worker asks for changes after its last cursor.
+  Sync worker -> Local DB : page + new cursor | The page and the new cursor are saved in one transaction, so the cursor never runs ahead of the data.
+@@ taillatency
+flow:
+  Client [client: user request] -> Root [svc: root server] : request | One user request enters the root server.
+  Root -> Leaf 1 [svc: 100 leaves in all], Leaf 57 [svc: slow leaf], Leaf 100 : sub-request | The root fans out to all 100 leaves. Each leaf is slow, over 1 second, 1% of the time.
+  Leaf 57 -x> Root : no reply (SLOW) | The root waits for the slowest leaf. With 100 leaves, 1 - 0.99^100 = 63% of requests are slow.
+  Root ~> Replica B [svc: copy of leaf 57] : hedged call at d = p95 | At time d, the p95 latency of a leaf, no reply has come. The root sends the same call to another replica.
+  Replica B -> Root : reply (use this) | The first reply wins and the other call is cancelled. Both copies are slow only 0.01 x 0.01 = 0.0001 of the time.
+  * Root: request slow 1% | Now a request is slow 1 - (1-0.0001)^100 = 1% of the time, for about 5% extra load.
+@@ streamjoin
+flow:
+  Impressions [stream: left stream] -> Join operator [worker: interval join] : impression i | The join key is imp_id. The impression is stored in hash table L until the right watermark passes ts + 30 min.
+  Clicks [stream: right stream] -> Join operator : click c | A click arrives and probes hash table L for the same imp_id. The click is also kept in hash table R.
+  Join operator -> Output [topic: joined pairs] : (I1 C1) inner | I1 is found when C1 arrives at 10:12. The inner match is emitted at once.
+  * Join operator: watermark 10:33 | The watermark is the largest timestamp seen minus 5 minutes. It tells the join how long it must wait for clicks.
+  Join operator -> Output : (I3 NULL) outer | The watermark passes 10:32 and I3 had no click. The outer join emits it now, so it is delayed.
+  Clicks -x> Join operator : late click ts 10:20 | A click for I3 arrives after the watermark is 10:33. The state is gone, so it is dropped.
+@@ fanout
+flow:
+  Author A [client: post by A] -> Post store [db: posts] : new post | Account A has F followers and makes a post. The post is saved once.
+  Post store -> Fan-out workers [worker: batched per shard] : post id | Workers read the post and send it to all followers, batched per inbox shard.
+  Fan-out workers -> Inbox f1 [cache: follower inboxes] : F inbox writes | Each post costs F writes, one for every follower inbox. This is fan-out on write.
+  Reader R [user: follows G accounts] -> Inbox f1 : read feed | A read is one fetch of the inbox plus hydrating the posts. It is fast for the reader.
+  Reader R ~> Post store : pull big accounts | In a hybrid read, the few big accounts are not pushed. The reader pulls their recent posts instead.
+  Inbox f1 -> Reader R : pushed posts + merge | The pushed posts and the pulled posts are merged by time into one feed page.
+@@ discovery
+flow:
+  Instance A [svc: payment instance] -> Registry [db: etcd Consul K8s API] : register + lease TTL 10 s | Each instance registers itself and renews its lease every few seconds. Raft with a quorum keeps the registry correct.
+  Instance C [svc: crashing instance] -> Registry : register + lease | Instance C is also listed, until it stops renewing.
+  Registry -> Client [client: sidecar or gRPC lib] : watch stream of endpoints | The client watches a stream of endpoints, so it does not poll.
+  * Instance C: crashed at t=0 | C crashes at t=0 but it is still listed. Clients may still send traffic to it.
+  Registry -x> Instance C : lease expires, removed | At t=10 s the lease expires and C is deleted from the registry.
+  Registry -> Client : endpoint C removed | Watchers are told at about t=10.05 s. Clients stop sending traffic to C.
+  Client -> Instance A : request | The client picks a healthy instance and retries another one on error.
+@@ quantilesketch
+flow:
+  Host A [svc: latencies] -> Merge [worker: add counts] : sketch (2 KB) | Each host keeps its own small sketch of latencies and sends only the sketch, not raw values.
+  Host B [svc: latencies] -> Merge : sketch (2 KB) | A second host sends its sketch in the same way.
+  Host C [svc: latencies] -> Merge : sketch (2 KB) | The third host sends its sketch too.
+  Merge -> Fleet sketch [store: merged sketch] : counts add per bucket | Counts add up bucket by bucket. With alpha = 10 percent, each answer is within 10 percent of the true value.
+  Fleet sketch -> Query [client: dashboard] : p50 p99 p99.9 | Any quantile can be read from the merged sketch. An average of per-host p99 values is wrong and can be 25x off.
+@@ secindex
+flow:
+  Client [client: email=a@b.com] -> Index I2 [db: global index by email] : lookup email | A global index is partitioned by hash(email). One hash finds the right index partition.
+  Index I2 -> P1 [db: users row 77] : user_id 77 | The index entry points to user_id 77. A second hop reads the row from partition P1.
+  P1 -> Client : row | The global index costs 2 lookups per read, not 4.
+  Client ~> P0 [db: local index] : scatter to all | With local indexes the query goes to all 4 partitions. Latency is the slowest one.
+  Client ~> P1 : hit | Only P1 has the row. P0, P2 and P3 return empty. Gather and merge cost 4 lookups.
+  * Index I2: lag on async write | A write goes to P1 and I2. If the index is async, it lags; if sync, it needs two-phase commit.
+@@ bufferpool
+flow:
+  B-tree code [svc: query] -> Page table [cache: page id to frame] : get_page(file 4711) | The query asks for page 4711. The page table maps page ids to frames.
+  Page table -> Frame 17 [cache: pin 1 usage 3] : hit | On a hit, frame 17 already holds page 4711. The page is pinned while it is in use.
+  Page table -x> Clock sweep [worker: pick a victim] : miss | On a miss, the pool must free a frame. It picks an unpinned frame with the clock or LRU rule.
+  Clock sweep -> WAL [log: write ahead log] : flush log up to page LSN | If the victim page is dirty, the log is flushed first. Then the page is written, and the frame is reused.
+  Clock sweep -> Disk [store: disk or SSD] : read page 4711 | The page is read from disk into the free frame, and the query continues.
+  Background writer [worker: checkpointer] ~> Disk : write dirty pages early | Dirty pages are written in the order of oldest change, so recovery after a crash stays short.
+@@ progressive
+flow:
+  Clients [client: users] -> Router [gateway: Envoy Istio or LB] : requests | All traffic enters the router. It splits traffic by weight between two versions.
+  Router -> Stable v1 [svc: baseline] : weight 95% | Most traffic goes to the known good version.
+  Router -> Canary v2 [svc: new version] : weight 5% | A small share goes to the new version.
+  Stable v1, Canary v2 ~> Metrics [store: errors p99 CPU revenue] : per-version metrics | Both versions report errors, p99 latency, CPU and revenue per request.
+  Rollout controller [worker: Argo or Flagger] -> Metrics : query | At each step, the controller compares the canary with the baseline. The steps are 5%, 25%, 50% and 100%.
+  Rollout controller -> Router : widen weight | If the check passes, the controller sets a higher canary weight.
+  Rollout controller -x> Canary v2 : fail, weight 0 | If the check fails, the weight goes back to 0. That is the rollback.
+@@ loadshed
+flow:
+  Clients [client: callers] -> Gateway [gateway: auth quota tag] : request | The gateway checks auth and quota and tags the request with a criticality. Rejecting here is cheapest, 50-100 us.
+  Gateway -> Admission control [svc: limit and priority] : tagged request | It checks in-flight count against a limit, priority against a cutoff and deadline against the p50 time.
+  Admission control -x> Clients : 503 or 429 + Retry-After | If a check fails, the request is rejected. The client backs off with jitter and a retry budget of at most 10%.
+  Admission control -> Bounded queue [queue: LIFO if busy] : accepted | An accepted request waits in a bounded queue. When the system is busy, the newest requests go first.
+  Bounded queue -> Workers [worker: 20 workers] : dequeue | Workers take requests from the queue and do the work.
+  * Admission control: limit x 0.9 | When latency goes up, the limit is multiplied by 0.9. When latency is fine, the limit grows by 1/limit.
+@@ supplychain
+flow:
+  Source repo [svc: reviewed branch] -> Build platform [worker: hermetic build] : commit | A hosted and isolated build uses pinned inputs. It makes an SBOM and provenance, and signs the digest with an OIDC certificate.
+  Build platform -> Registry [store: image @sha256] : image + sig + SBOM + prov. | The registry keeps the image by digest, with its signature, SBOM and provenance next to it.
+  Build platform -> Transparency log [log: Merkle tree] : log entry | The signing event is written to a public log, so a false signature is hard to hide.
+  Transparency log -> Admission policy [gateway: deploy time check] : inclusion proof | At deploy time the policy gets proof that the signature is in the log.
+  Registry -> Admission policy : image + attestations | The policy checks the digest, signature, identity, provenance level, SBOM and CVEs.
+  Admission policy -x> Registry : reject unsigned image | An image without a valid signature from our workflow is not run. Passing images run.
+@@ promptinj
+flow:
+  Untrusted content [ext: web email PDF tool] -> Quarantined LLM [model: no tools no secrets] : text | Content from outside is read only by a model that has no tools and no secrets.
+  Quarantined LLM -> Privileged agent [model: plan and control flow] : schema-checked data | Only typed values, checked against a schema, cross the trust boundary.
+  User [user: trusted request] -> Privileged agent : user prompt | Control flow comes from the trusted user request only.
+  Privileged agent -> Policy check [gateway: scope taint allow-list] : tool call | Every tool call is checked for scope, taint and an allow-list.
+  Privileged agent -> Human approval [user: send delete spend] : risky action | A person approves actions that send, delete or spend.
+  Policy check -> Tools [svc: least privilege] : allowed call | Tools run with least privilege and egress goes only to an allow-list.
+  Policy check -x> Tools : blocked call | A call that is out of scope or tainted is refused. Remove one leg of the trifecta: private data, untrusted content or an outward channel.
+@@ hybridsearch
+flow:
+  Query [client: how do I get money back] -> BM25 index [search: inverted index] : query terms | BM25 matches exact words and rare ids such as ERR_4021. It returns the top 100 documents.
+  Query -> ANN index [search: HNSW vectors] : embedded query | The query is embedded and matched by meaning, so paraphrases are found. It also returns the top 100.
+  BM25 index, ANN index -> Fusion [worker: RRF] : two ranked lists | Fusion scores each document as the sum of 1/(60 + rank). It keeps the top M = 50.
+  Fusion -> Cross-encoder [model: query + doc] : top 50 | The cross-encoder reads the query and each document together and gives a relevance score.
+  Cross-encoder -> LLM context [client: user or LLM] : top K = 5 | The documents are sorted by score and the best 5 are kept. Recall at 100 limits the final quality.
+@@ freqcap
+flow:
+  Bid request [client: user U7] -> Decision service [svc: bidder] : bid request | A bid request arrives for user U7. The service must decide which campaigns may bid.
+  Decision service -> Identity graph [svc: user to node] : 1. resolve ID | U7 is mapped to a person node, N42, so all devices share one count.
+  Decision service -> Counter store [db: sharded by hash N42] : 2. read counters of N42 | One read returns the counts of all campaigns, such as C1 3 per day and C2 1 per day.
+  Decision service -> Bid request : 3. eligible C2 C5 | Campaigns with count at or over the cap are dropped. The rest can bid.
+  Beacon [client: impression beacon] ~> Stream [stream: Kafka] : user U7 camp C2 | Later an impression beacon arrives. It goes into a stream, away from the bid path.
+  Stream ~> Counter updater [worker: updates counts] : event | The updater reads the stream.
+  Counter updater ~> Counter store : 4. +1 | The updater adds 1 to the count of campaign C2 for node N42.
+@@ threadpool
+flow:
+  Producers [client: request threads] -> Bounded queue [queue: tasks t5 t6 t7] : submit task | Request threads submit tasks. The queue has a fixed size, so memory cannot grow without limit.
+  Bounded queue -> Workers [worker: N threads] : take | A condition variable wakes a worker when the queue is not empty. Each worker loops: take a task, run it.
+  Bounded queue -x> Rejection policy [svc: block or caller-runs] : else reject | A new task goes through four steps: below core threads start one, queue has room enqueue, below max threads start extra, else reject.
+@@ ltr
+flow:
+  Query [client: cheap flights to goa] -> Retrieval [search: BM25 or vector] : query | Stage 1 finds 1,000 candidate documents in about 5 ms.
+  Retrieval -> LambdaMART [model: 500 trees 100 features] : 1,000 docs | Each document gets features such as bm25 of title, age, ctr and price. The score is a sum of tree outputs, about 2 ms.
+  LambdaMART -> Cross-encoder [model: transformer] : top 50 | A transformer reads the query and each document together. This takes about 10-50 ms on a GPU for 50 documents.
+  Cross-encoder -> Results page [client: top 10] : top 10 | The best 10 documents form the results page. Each stage sees fewer documents but costs more per document.

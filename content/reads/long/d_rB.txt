@@ -48,6 +48,14 @@ diagram:
    Failure in cell 2 hurts only its own customers
    Static data (rates, codes) is copied into every cell
    Reports and search read from cells through a separate async path
+flow:
+  Customers [client: customers A to Z] -> Cell router [gateway: key to cell table] : request + customer ID | The router reads the partition key and finds the one cell that owns this customer.
+  Cell router -> Cell 1 [svc: app queues cache] : customers A to F | The request goes to the owning cell. This cell has its own compute, queues and cache.
+  Cell 1 -> Cell 1 database [db: own data only] : read and write | All data for this customer sits in the cell, so no call to another cell is needed.
+  Cell router -> Cell 2 [svc: app queues cache] : customers G to M | Other customers go to other cells. There are no calls between cells on the request path.
+  Release [worker: deploy waves] ~> Cell 1 : wave 1 build | Deploys go cell by cell. Wave 1 reaches cell 1 first, and a bad build is rolled back at the first failure.
+  Cell 1 ~> Reports [lake: reports and search] : async export | Reports and search read from cells through a separate asynchronous path, so they stay out of the request path.
+  * Cell 2: failed | A failure in cell 2 hurts only its own customers. Customers in other cells keep working.
 example: A payment product has 1,000,000 merchants. At peak it serves 12,000 requests per second. One database cluster for all merchants is the old design. A bad deploy or a full disk stops all 1,000,000 merchants.
 Step 1: choose the limit. Load tests show that one cell runs well up to 2,000 requests per second and 150,000 merchants. The team plans to run each cell at no more than 70% of that. So the target is 1,400 requests per second per cell.
 Step 2: count cells. Peak load is 12,000 requests per second. 12,000 / 1,400 is about 8.6, so 9 cells for load. Merchants: 1,000,000 / 105,000 (70% of 150,000) is about 9.5, so 10 cells for data. Take the larger number and add a spare. The team runs 12 cells, so each holds about 83,000 merchants and about 1,000 requests per second at peak. That is about 50% of the limit, which leaves room for growth and for taking one cell out.
@@ -146,6 +154,16 @@ diagram:
            +-------------------+
    cert carries spiffe://acme.com/payments/ledger  (rotates ~hourly)
    peer checks: chain to trust bundle + SPIFFE ID allowed by policy
+flow:
+  SPIRE agent [worker: on each node] -> SPIRE server [svc: CA and entries] : cloud instance document | The agent proves which node it runs on. The server checks the evidence with the platform.
+  + SPIRE server -> SPIRE agent : agent SVID
+  Workload A [svc: no secret stored] -> SPIRE agent : connect to local socket | A process connects to the Workload API on a local Unix socket. It sends no secret.
+  * SPIRE agent: selectors collected | The agent asks the kernel who is calling. It collects selectors such as user, binary path and Kubernetes service account.
+  SPIRE agent -> SPIRE server : sign SVID for matched ID | The selectors match a registration entry, so the agent asks the server to sign an SVID for that SPIFFE ID.
+  SPIRE agent -> Workload A : X.509 SVID + trust bundle | The workload gets its certificate, private key and trust bundle. The default X.509 SVID lifetime is 1 hour.
+  Workload A -> Workload B [svc: no secret stored] : mutual TLS | Both sides show an SVID. Each side checks the chain to the trust bundle and the SPIFFE ID.
+  SPIRE agent ~> Workload A : renewed SVID | The agent renews the SVID before it expires and streams it to the workload, so no restart is needed.
+  Unknown process [svc: no matching entry] -x> SPIRE agent : connect | No registration entry matches the selectors, so the caller gets no identity.
 example: A cluster has 3 services: web, ledger and report. Trust domain: acme.com. The ledger is allowed to be called by web only.
 Step 1: register. The operator adds entries on the SPIRE server. Entry A: selectors k8s:ns:shop and k8s:sa:web map to spiffe://acme.com/shop/web. Entry B: k8s:ns:shop and k8s:sa:ledger map to spiffe://acme.com/shop/ledger. Entry C does the same for report. Nothing is stored in any pod.
 Step 2: start. A new ledger pod starts on node n7. The agent on n7 already attested to the server when it started, using the node's Kubernetes token. The ledger process opens the Workload API socket. It sends no password. The agent reads the process ID from the kernel, finds the pod, reads its service account "ledger" in namespace "shop", and matches Entry B.
@@ -246,6 +264,14 @@ diagram:
 
   Tuning loop: eval set -> cost-quality curve -> pick threshold
                -> monitor -> re-check when a model or price changes
+flow:
+  Client [client: app request] -> Router [gateway: rules and learned score] : prompt | The router uses task type, size and user tier, and a learned score for the chance that the weak model is enough.
+  Router -> Weak model [model: cheap and fast] : easy request | An easy request goes to the cheap and fast model.
+  Router -> Strong model [model: costly and best] : hard or unsure | Hard or unsure requests go to the strong model. It costs more but gives the best quality.
+  Weak model -> Verifier [worker: cascade variant] : weak answer | In the cascade variant, a verifier checks the weak answer. For example, the JSON parses or the tests pass.
+  Verifier -> Client : pass, answer returned | If the check passes, the cheap answer is returned and the strong model is never called.
+  Verifier -> Strong model : fail, escalate | If the check fails, the same request goes to the strong model. Hard requests are paid for twice.
+  Eval set [store: test prompts] ~> Router : cost-quality curve | Run every model on a test set, plot the curve and pick the threshold. Repeat when a model or price changes.
 example: A support assistant gets 1,000,000 requests a month. Each request has about 1,500 input tokens and 500 output tokens. Assume these prices, used only for the exercise. Strong model: $3 per million input tokens and $15 per million output tokens. Weak model: $0.30 and $1.50 per million.
 Step 1: cost of each model alone. Strong: input 1,500 × 1,000,000 = 1.5 billion tokens, so 1,500 × $3 = $4,500. Output 500 million tokens, so 500 × $15 = $7,500. Total $12,000 a month. Weak model: one tenth of that, $1,200 a month.
 Step 2: the eval set. You test 2,000 real requests. The strong model is right on 94%. The weak model is right on 84%. For 82% of requests both are right, for 12% only the strong model is right, for 2% only the weak model is right, and for 4% both fail.

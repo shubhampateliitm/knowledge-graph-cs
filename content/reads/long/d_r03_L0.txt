@@ -39,6 +39,13 @@ diagram:
                       v   apply in dependency order
           vpc -> subnet, sg (in parallel) -> vm
           destroy runs in the reverse order
+flow:
+  Terraform CLI [svc: plan and apply] -> main.tf [store: desired state] : read configuration | Terraform reads the configuration: the vpc, the subnet, the security group sg.web and the VM vm.app.
+  Terraform CLI -> terraform.tfstate [store: known resources] : read state | The state file maps names to real ids. It has no sg.web yet, so Terraform knows it was never created.
+  Terraform CLI -> Cloud API [ext: real resources] : refresh | Terraform asks the cloud what really exists now, for example the VM i-09f of type t3.
+  * Terraform CLI: plan ready | The diff gives a plan: create sg.web and update vm.app from t3 to t3.large.
+  Terraform CLI -> Cloud API : create sg.web | Apply runs in dependency order. The vpc comes first, then the subnet and security group in parallel.
+  Terraform CLI -> Cloud API : update vm.app | The VM depends on the subnet and the security group, so it is changed last. Destroy runs in the reverse order.
 example: Take a small configuration with four resources: a VPC, a subnet, a security group and one instance. The subnet and the security group each refer to the VPC. The instance refers to both the subnet and the security group. The graph has three levels: the VPC alone, then the subnet and the security group, then the instance.
 First run, empty state. Terraform plans "4 to add". With parallelism 10, it creates the VPC first. When it finishes (a few seconds), it starts the subnet and the security group at the same moment. When both are done, it creates the instance, which takes roughly 20 to 40 seconds because the provider waits for the instance to reach the running state. State now holds four entries with their real IDs.
 Second run, you change the instance type from t3.micro to t3.large. The provider knows that the instance type can be changed in place after a stop and start, so the plan says "1 to change". Nothing else is touched. If you instead change the AMI (the machine image), the schema marks it as force-new, and the plan says "1 to add, 1 to destroy" for the same resource, shown as -/+. The old instance is destroyed and a new one is created, and anything that stored data on its local disk is lost. This is the kind of line to read carefully in a review.
@@ -457,6 +464,13 @@ diagram:
                                | Alertmanager   |--->| PagerDuty |
                                | group, silence |    | Slack     |
                                +----------------+    +-----------+
+flow:
+  Service discovery [svc: K8s API EC2 Consul] -> Prometheus [svc: scrape pools and rules] : target list | Discovery finds the targets. Relabeling rules then filter and rewrite the labels before Prometheus scrapes them.
+  Prometheus -> Pods [svc: /metrics endpoints] : HTTP GET every 15 s | Prometheus pulls the metrics from each pod. The samples go to the head block in RAM and to the WAL on disk.
+  Prometheus ~> Thanos or Mimir [lake: long-term store] : remote write | Every 2 hours the head becomes a block on disk. Remote write also sends samples to a long-term store.
+  Grafana [client: dashboards] -> Prometheus : PromQL | Grafana queries Prometheus with PromQL and draws the result in a panel.
+  Prometheus -> Alertmanager [svc: group and silence] : firing alerts | The rules engine checks alert rules. When a rule fires, Prometheus sends the alert to Alertmanager.
+  Alertmanager -> PagerDuty or Slack [ext: notification] : grouped alert | Alertmanager groups the alerts, applies silences and sends one notification to the on-call channel.
 example: Take a service "orders" with 20 pods. Each pod exposes http_requests_total with labels method (5 values), status class (4 values: 2xx, 3xx, 4xx, 5xx) and handler (50 values). Each pod creates up to 5 × 4 × 50 = 1,000 series, though in practice many combinations never happen. Say 600 do. With 20 pods, that is 12,000 series. A latency histogram with 12 buckets per handler, method and status class would add 12 more series for each combination, so about 144,000 more. So one service already has about 150,000 series. Prometheus holds the active series in memory, at roughly 2 to 4 KB each, so this one service costs about 450 MB of RAM. This is the kind of arithmetic you do before adding a label.
 Now the storage arithmetic. Suppose the server holds 1,000,000 active series and scrapes every 15 seconds. That is 1,000,000 / 15 ≈ 66,700 samples per second. Per day: 66,700 × 86,400 ≈ 5.76 billion samples. At about 1.5 bytes per sample, that is about 8.6 GB per day, and 15 days of retention needs about 130 GB of disk. Raw, at 16 bytes per sample, it would be 92 GB per day, about ten times more. This is why the Gorilla compression matters.
 Next, a query. The counter shows the values 1000 at t=0, 1150 at t=15 s, 1300 at t=30 s, and so on, increasing by 150 every 15 seconds. rate(http_requests_total[1m]) looks at the samples in the last minute, (about four of them), computes the increase divided by the time span, and returns about 150 / 15 = 10 requests per second. If the pod restarts and the counter falls from 2,200 to 40, rate() sees the drop, treats it as a reset, and adds the missing increase instead of reporting a large negative number. Rule of thumb: use a range of at least four times the scrape interval so that the window always contains enough samples.
@@ -545,6 +559,15 @@ diagram:
       | Jaeger    | | Mimir     | | files     |
       +-----------+ +-----------+ +-----------+
   one trace = A -> B -> C -> D, all sharing the same 16-byte trace ID
+flow:
+  checkout [svc: span A] -> orders [svc: span B] : HTTP + traceparent | The caller adds a traceparent header with the trace ID and its own span ID, so the next service can join the trace.
+  orders -> payments [svc: span C] : gRPC + traceparent | The same header travels on every hop. All spans share one 16-byte trace ID.
+  payments -> postgres [db: span D] : SQL | The database call becomes the last span. One trace is now A, B, C and D.
+  checkout, orders, payments ~> Collector [gateway: OTLP 4317 and 4318] : OTLP spans | The SDK in each process sends data to the Collector over OTLP, by gRPC on port 4317 or HTTP on port 4318.
+  * Collector: batch and enrich | Receivers take the data in. Processors batch, enrich and retry. A gateway tier can also do tail sampling and routing.
+  Collector -> Tempo or Jaeger [search: traces] : export traces | An exporter sends traces to a trace backend.
+  Collector -> Prometheus or Mimir [db: metrics] : export metrics | Metrics go to a metrics backend.
+  Collector -> Loki [store: logs] : export logs | Logs go to a log backend. The app code does not change when you change a backend.
 example: A request enters the checkout service, which calls orders over HTTP, which calls payments over gRPC, which runs one SQL query. Each service creates a server span, plus a client span for each outgoing call, so a request makes roughly 4 server spans, 3 client spans and perhaps a few internal ones: about 10 to 12 spans.
 Propagation first. The checkout service has no incoming trace header, so it creates a new trace ID, 0af7651916cd43dd8448eb211c80319c, and a span ID, say b7ad6b7169203331. When it calls orders, it injects traceparent: 00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01, where 01 means "sampled". The orders service extracts it and creates its own server span with a new span ID and the parent b7ad6b7169203331. In the trace view, the spans form a tree with times: checkout 180 ms in total, orders 150 ms, payments 120 ms, and the SQL query 95 ms. Reading the tree, you can see at once that 95 of the 180 ms went to one query.
 Now cost. Suppose the system serves 10,000 requests per second, each trace has 12 spans, and each span is about 500 bytes in OTLP. One trace is about 6 KB, so keeping everything means 10,000 × 6 KB = 60 MB per second, which is about 5.2 TB per day. Head sampling at 1% reduces this to about 52 GB per day, but it also drops 99% of the rare slow or failing requests that you want to see. A tail sampling policy keeps all traces with an error or a duration over 1 s and 1% of the others. If 0.5% of requests are errors or slow, the kept volume is about 1.5% of the traffic: roughly 78 GB per day, and every interesting trace is present. The price is that the Collector gateway must buffer all spans of a trace for a decision window, such as 30 seconds. At 60 MB/s, that is 1.8 GB of memory for one window, split across the gateway instances.
@@ -714,6 +737,11 @@ diagram:
               AZ a: shards 1-3     AZ b: shards 4-6     AZ c: shards 7-9
               (any k of the 9 shards rebuild the object)
   background: scrubbing, repair of lost shards, rebalancing hot disks
+flow:
+  Spark executor [client: S3 client] -> S3 front end [gateway: IAM policy throttle] : PUT part-0001.parquet | The front end checks the caller with IAM, checks the policy, applies throttling and routes the request.
+  S3 front end -> Index [db: key to shard list] : bucket + key | The index subsystem maps (bucket, key) to a list of shards. It keeps sorted keys and is strongly consistent.
+  S3 front end -> AZ a [store: shards 1-3], AZ b [store: shards 4-6], AZ c [store: shards 7-9] : data + parity shards | The object becomes k data shards plus m parity shards. They are spread over three Availability Zones.
+  Scrubber [worker: background repair] ~> AZ b : rebuild lost shard | Background jobs scrub the disks and repair lost shards. Any k of the 9 shards can rebuild the object.
 example: Take a 1 TB dataset of Parquet files that a Spark job scans once a day, and compare two ways to store it.
 Layout 1: 8,192 files of 128 MB each. Listing needs 9 LIST calls (1,000 keys per call). A scan makes about 8,192 GET requests (or a few more with range reads), and S3 charges roughly 0.0004 dollars per 1,000 GET requests, which is 8.2 requests-thousand × 0.0004 ≈ 0.003 dollars. Reading one 128 MB file with one connection at about 90 MB/s takes about 1.4 seconds, plus a first-byte latency of perhaps 30 ms, which is 2% overhead. With 200 task slots in parallel, the whole terabyte is read in 8,192 / 200 × 1.4 s ≈ 57 to 60 seconds, at an aggregate rate of about 18 GB/s.
 Layout 2: 1,048,576 files of 1 MB each (a streaming job that writes small files). Listing needs about 1,050 LIST calls, which are sequential unless you list by prefix in parallel. A scan needs 1,048,576 GETs: 0.0004 × 1,048.6 ≈ 0.42 dollars per scan, about 128 times more than layout 1. Each 1 MB file takes about 11 ms to transfer at 90 MB/s, but also has 30 ms of first-byte latency, so latency is 73% of the time per file. With the same 200 slots, the scan takes 1,048,576 / 200 × 41 ms ≈ 215 seconds, almost four times slower, and a task's time is dominated by waiting. This is the small-files problem, and it is why Delta and Iceberg have compaction jobs (OPTIMIZE) and why S3 Tables offers automatic compaction.
@@ -797,6 +825,12 @@ K8s API ->| istiod: xDS config server | CA | webhook    |
   one Envoy per pod              one ztunnel per node (L4 mTLS)
   iptables: out -> :15001        waypoint per namespace or service
             in  -> :15006        (L7 routing and authorization)
+flow:
+  K8s API [svc: services and pods] -> istiod [svc: xDS server and CA] : watch config | The control plane watches Kubernetes and computes the configuration for the proxies.
+  istiod -> Envoy A [gateway: sidecar of pod A], Envoy B [gateway: sidecar of pod B] : xDS + certs | istiod pushes the configuration and the mTLS certificates to each Envoy proxy.
+  App A [svc: pod A] -> Envoy A : out to port 15001 | In sidecar mode, iptables rules send the outbound traffic of the app to its Envoy.
+  Envoy A -> Envoy B : mTLS | The two proxies talk with mutual TLS. The apps do not change.
+  Envoy B -> App B [svc: pod B] : in from port 15006 | iptables sends the inbound traffic to the sidecar first. The sidecar then passes it to the app.
 example: Take a namespace "shop" with 200 pods, each with a sidecar. A team deploys a new version of the payments service, v2, next to v1 and wants a canary.
 First, security. The platform team applies a PeerAuthentication in STRICT mode for namespace shop. Now any plain-text connection to a pod in shop is rejected. The orders pod calls payments; the two sidecars exchange certificates, and the payments proxy sees the caller's identity spiffe://cluster.local/ns/shop/sa/orders. An AuthorizationPolicy on payments allows only that principal, for POST on /charge. A request from the reporting service, whose identity is sa/reporting, gets 403 from the payments sidecar before it reaches the application.
 Second, the canary. A VirtualService for payments sends 95% of requests to subset v1 and 5% to subset v2 (subsets are defined in a DestinationRule by pod labels). At 400 requests per second to payments, v2 gets about 20 requests per second. The dashboard shows the 5xx ratio per version, from sidecar metrics. If v2 has an error ratio of 2% against 0.05% for v1, v2 produces 0.4 errors per second from only 20 requests per second, a ratio 40 times higher, and the team sees the difference within a minute. They move the split to 25%, 50% and 100%, or back to 0 in one apply, with no deploy. The rollback needs seconds, since it is an xDS push to the proxies.

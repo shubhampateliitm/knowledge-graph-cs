@@ -40,6 +40,15 @@ diagram:
      ckpt 1: [sys, user, ai(tool_calls)]          next = tools
      ckpt 2: [..., tool, tool]                    next = model
      ckpt 3: [..., ai(final answer)]              next = (none)
+flow:
+  Application [client: thread_id t-42] -> Model node [model: before and after hooks] : user message | create_agent builds a graph. Each hop between nodes is one super-step.
+  Model node -> Tool node [worker: runs in parallel] : tool_calls | The last AI message has tool calls, so the conditional edge goes to the tools.
+  Model node ~> Checkpointer [db: PostgresSaver] : ckpt 1, next = tools | After every super-step the state is saved under the thread_id, with the next nodes to run.
+  Tool node -> Model node : ToolMessages | Each result returns with the same ID as its call. The model node runs again.
+  + Tool node ~> Checkpointer : ckpt 2, next = model
+  Model node -> Application : final answer | No tool calls are left, so the graph goes to END.
+  + Model node ~> Checkpointer : ckpt 3, next = none
+  * Tool node: one call failed | The writes of nodes that succeeded are kept as pending writes. On resume they are not run again.
 example: Take a support agent built with create_agent. It has two tools: get_order(order_id), which calls an internal API, and search_policy(query), a retriever that returns 4 chunks of about 500 tokens each. The system prompt is 600 tokens, the two tool schemas add about 300 tokens, and the user writes 20 tokens: "Where is order 4417, and can I still return it?" Assume a model priced at $3 per million input tokens and $15 per million output tokens.
 Super-step 1 runs the model node. The input is 600 + 300 + 20 = 920 tokens. The model answers with two tool calls in one message, about 60 output tokens: get_order("4417") and search_policy("return window"). The add_messages reducer appends this message, and checkpoint 1 is saved with next = tools.
 Super-step 2 runs the tool node. The two calls are independent, so they run at the same time: the order API takes 80 ms and the retriever 250 ms, so the step takes about 250 ms, not 330 ms. get_order returns about 150 tokens of JSON and search_policy about 2,000 tokens. Both ToolMessages are appended, and checkpoint 2 is saved with next = model.
@@ -117,6 +126,15 @@ diagram:
                        +-------------+   +--------------------+
 
   every request: {jsonrpc, id, method, params, _meta{version, caps}}
+flow:
+  Host app [client: one client per server] -> Local server [svc: stdio subprocess] : tools/list | At start-up the host lists the tools of each server. A local server is a subprocess that speaks newline-delimited JSON-RPC.
+  Host app -> Load balancer [lb: plain load balancer] : POST /mcp tools/list | A remote server uses Streamable HTTP. Every request is self-contained, so a plain load balancer can pick any instance.
+  + Load balancer -> Remote server [svc: many instances] : tools/list
+  Model [model: LLM] -> Host app : tool call | The model never talks to a server. The host maps the call to the right client and applies its approval policy.
+  Host app -> Local server : tools/call | The host sends tools/call. An error inside the tool comes back as a normal result with isError true, so the model can retry.
+  Host app -x> Load balancer : no valid token | A remote server uses OAuth 2.1. A request without a valid token gets 401 and a pointer to the protected-resource metadata.
+  Load balancer -> Remote server : tools/call with token | The client gets a token bound to this server and repeats the call. Any instance can answer it.
+  Remote server -> Host app : input_required + state | The server asks for user input and keeps no memory. The host shows the form and retries with the answer and the same requestState.
 example: A developer's coding agent is connected to two MCP servers: a local Postgres server over stdio with 3 tools, and a remote code-hosting server over Streamable HTTP with 35 tools. Anthropic measured that a code-hosting server of this size costs about 26,000 tokens of tool definitions, and a five-server setup with 58 tools about 55,000 tokens. Assume our two servers cost 28,000 tokens, and input costs $3 per million tokens.
 Without caching, each model call resends the 28,000 definition tokens: 28,000 × $3 / 1,000,000 = $0.084. A session with 20 model calls spends 20 × $0.084 = $1.68 on definitions alone. With prompt caching, where cached tokens cost about a tenth of the normal price, the session costs about $0.17, but only if the tool list is byte-for-byte the same in every call. That is why the 2026 spec asks servers to keep the order stable. Loading only the tools a task needs (tool search) cut Anthropic's 77,000-token example to about 8,700 tokens.
 Now one call. The user asks "How many users signed up yesterday?" The model calls postgres__query with a SQL count. The host strips the prefix, treats the tool as read-only by its own policy (not by trusting the server's annotation), and writes one line to the subprocess: {"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"query","arguments":{…},"_meta":{…}}}. The server runs the query in 40 ms and writes back {"jsonrpc":"2.0","id":7,"result":{"resultType":"complete","content":[{"type":"text","text":"count: 1824"}],"isError":false}}. The local round trip adds well under a millisecond, and the model answers "1,824 sign-ups."
@@ -191,6 +209,14 @@ diagram:
   | runs,   |  |    MLmodel, model.pkl,        |
   | metrics |  |    requirements.txt, sig      |
   +---------+  +-------------------------------+
+flow:
+  Training job [worker: start_run and log_model] -> Tracking server [svc: FastAPI and UI] : REST: params and metrics | The client logs settings, metrics at each step and files to the tracking server over a REST API.
+  Tracking server -> Backend store [db: Postgres runs and metrics] : metric rows | Small structured records go here. A metric is a row of run, key, value, timestamp and step.
+  Tracking server -> Artifact store [store: S3 path per run] : model files | Large files go under a path per experiment and run. The server can proxy uploads, so jobs need no cloud credentials.
+  Tracking server -> Model registry [svc: names and versions] : register ctr v7 | Registering a model under a name creates the next version, linked to the run that made it.
+  * Model registry: champion points to v7 | Promotion moves an alias. Rollback moves it back. Both are one API call, and the serving code does not change.
+  Scoring service [svc: serving or batch] -> Model registry : load ctr@champion | The service loads by alias. The registry resolves it to the version the alias points to now.
+  Scoring service -> Artifact store : MLmodel and model files | The model directory has an MLmodel file, a signature and environment files, so any tool that knows pyfunc can load it.
 example: An ad-tech team trains a click-through-rate (CTR) model with gradient-boosted trees. They run a grid search over 4 values of max_depth, 3 learning rates and 2 feature sets: 4 × 3 × 2 = 24 runs in the experiment "ctr-model". Each run logs 6 parameters, plus 2 metrics (validation log-loss and AUC) at each of 300 boosting rounds, so 2 × 300 = 600 metric rows per run and 24 × 600 = 14,400 rows in total. At roughly 100 bytes per row that is about 1.4 MB in Postgres, which is trivial. Each run also saves a 40 MB model, so the artifact store grows by 24 × 40 = 960 MB, which is why artifacts live in S3 and not in the database.
 Logging cost matters too. If every metric value were a separate REST call of about 20 ms, one run would spend 600 × 20 ms = 12 s just logging. Logging both metrics of a step in one batch call halves that to 300 calls, or 6 s, and asynchronous logging takes it almost entirely off the training path.
 A search for "metrics.auc > 0.775" ordered by AUC returns the best run: max_depth 8, learning rate 0.05, feature set B, AUC 0.781. The team registers its model as version 7 of ctr. The current @champion is version 6, which scored 0.774 on the same frozen hold-out set. Their CI rule says: promote if AUC improves by at least 0.005 and the p99 prediction latency stays under 10 ms. 0.781 − 0.774 = 0.007, which passes, and a latency test measures 6 ms. The CI job moves @champion from version 6 to version 7. The serving fleet loads models:/ctr@champion when it starts or refreshes, so it picks up version 7 with no code change.
@@ -265,6 +291,13 @@ diagram:
   | full history,   |                     | key -> latest   |
   | as-of join      | <-- push (stream)-> | values + ts     |
   +-----------------+                     +-----------------+
+flow:
+  Feature repo [client: Python definitions] -> Registry [db: file or SQL] : feast apply | Apply checks the definitions and writes them to the registry. Every training job and server reads it.
+  Training job [worker: entity_df with labels] -> Offline store [lake: BigQuery or Spark] : get_historical_features | An as-of join takes the newest row not after the event time and not older than the TTL. No match gives null.
+  Offline store -> Online store [cache: Redis or Dynamo] : materialize latest per key | Materialize copies the newest row for each entity key into the online store, with its event timestamp.
+  Model service [svc: prediction request] -> Online store : get_online_features | The service reads one value per feature per entity. The same TTL rule as in training applies.
+  Stream job [worker: Flink or Spark] ~> Online store : push new values | A push source writes new values within seconds. Without it, online values are only as new as the last materialization.
+  Online store -x> Model service : null (older than TTL) | A value older than the TTL comes back as null. Null means unknown, which is better than a stale value.
 example: An ad platform predicts clicks per device. A daily job writes the feature view device_stats with features clicks_7d and impr_7d, entity device_id, and TTL = 2 days. For device d42 the offline table holds four rows (event timestamps at midnight UTC, written by the job at 02:00):
 2026-03-01 00:00: clicks_7d = 3, impr_7d = 400. 2026-03-02 00:00: 5 and 420. 2026-03-03 00:00: 9 and 450. 2026-03-08 00:00: 2 and 300.
 The entity dataframe holds three ad impressions for d42, with labels. Event A is at 2026-03-02 15:30. The newest row not after 15:30 is 03-02 00:00, which is 15.5 hours old, inside the 48-hour TTL, so A gets clicks_7d = 5 and impr_7d = 420, a recent click rate of 5 / 420 ≈ 1.19%. Event B is at 2026-03-03 09:10. It gets the 03-03 row, 9 and 450, a rate of 2.0%. Event C is at 2026-03-06 12:00. The newest row not after it is 03-03 00:00, which is 3.5 days old, beyond the TTL, so both features are null.

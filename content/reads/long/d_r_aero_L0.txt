@@ -43,6 +43,15 @@ diagram:
   |   ^ below 50%: defrag copies live records, frees block   |
   +----------------------------------------------------------+
          replica of partition 1,703 on node D (other rack)
+flow:
+  Client [client: smart client] -> Node B [db: master of partition] : digest, partition 1,703 | The client hashes the key with RIPEMD-160 and uses 12 bits for the partition. Its map says node B is master.
+  * Node B: index found in RAM | The 64-byte index entry gives the device, block and offset of the record. No router or coordinator is used.
+  Node B -> NVMe SSD [store: raw device] : one random read | A read is one I/O to the exact block, so it is fast.
+  Node B -> NVMe SSD : 8 MiB sequential write | New record versions fill a write block in RAM. A full block goes to the SSD in one sequential write.
+  Node B -> Node D [db: replica on other rack] : replicate write | With replication factor 2, the client gets its answer only after the replica has the write.
+  Node B ~> NVMe SSD : defrag below 50% live | A block with less than 50% live records is copied into a new write block and freed.
+  Client -x> Node B : node stops answering | Heartbeats fail, and the remaining nodes agree on new members with a Paxos-based protocol.
+  * Node D: new master | The partition gets a new master and the client map updates. Clients keep working while data migrates.
 example: A CTV ad platform stores one profile per device: segment ids, frequency counters for active campaigns and a few timestamps. It has 2 billion devices. An average profile is 1 KiB. It needs about 1.5 million reads and 300,000 writes per second at peak, with p99 under 2 ms. It runs replication factor 2.
 Index memory. The primary index needs 64 bytes × 2 billion records × 2 copies = 256 GB across the cluster, about 238 GiB. With 8 nodes, each node needs about 30 GiB of RAM for the index. Sprigs add a little more: at about 32 records per sprig that is 16,384 sprigs per partition, 10 bytes each, so roughly 170 MB per node.
 Data on flash. Live data is 2 billion × 1 KiB × 2 copies, about 4 TB across the cluster, so 500 GB per node. Defragmentation only reclaims blocks below 50% live, so the device is never full of live data. Plan for live data to use at most about half of the device. Each node therefore needs about 1 TB of usable NVMe, for example two 960 GB drives.

@@ -606,6 +606,11 @@ diagram:
         | ports           |
         |  domain model   |   aggregates, value objects, events
         +-----------------+
+flow:
+  Sales and Orders [svc: Campaign = contract] -> Delivery [svc: Campaign = line items] : CampaignBooked | Sales publishes its language as an event. Delivery reads it and builds line items, pacing and targeting.
+  Sales and Orders -> Billing [svc: Campaign = invoice line] : InvoiceRequested | The same word "Campaign" means an invoice line in Billing. Each context keeps its own model.
+  Delivery -> Measurement [svc: Campaign = report dimension] : ImpressionServed | Delivery sends an event for each impression. In Measurement a campaign is only a reporting dimension.
+  Measurement -> Billing : totals via ACL | An anti-corruption layer (ACL) translates Measurement terms into Billing terms, so one model does not leak into the other.
 example: Take an ad platform, which has a clear problem of different meanings.
 Step 1: collect the words. In an Event Storming session the team lists events in time order: ContractSigned, CampaignBooked, CreativeApproved, LineItemActivated, ImpressionServed, BudgetExhausted, InvoiceIssued. The experts say "campaign" in every context, but the sales lead means "what the advertiser bought for 500,000 dollars", the ad-ops person means "the 14 line items with targeting and frequency caps", and the finance person means "a line on the monthly invoice".
 Step 2: split by language. The team draws three bounded contexts, Sales, Delivery and Billing, and a fourth, Measurement. In Sales, `Campaign` has a signed budget, an advertiser and a period. In Delivery, `Campaign` has line items, targeting and a pacing plan, and it has no price. In Billing, there is `InvoiceLine`, and the word campaign is only a reference.
@@ -830,6 +835,15 @@ diagram:
 
   Per-host politeness: host A: fetch ... wait 10x ... fetch ...
                        host B:     fetch ... wait ... fetch
+flow:
+  URL frontier [queue: priority and per host] -> Fetcher [worker: robots.txt and DNS] : next allowed host | Front queues order URLs by priority. Back queues keep one queue per host with a next allowed time.
+  Fetcher -> Web host [ext: remote site] : GET | The fetcher checks robots.txt, resolves DNS and sends an HTTP request with a clear user agent.
+  Web host -x> Fetcher : 429 too many requests | The site asks the crawler to slow down. The frontier then waits before that host is used again.
+  Fetcher -> Content-seen [cache: hash SimHash MinHash] : page body | An exact hash finds copies. SimHash or MinHash with LSH finds near copies, so duplicates are dropped before indexing.
+  Content-seen -> Page store [store: to store and index] : new page | Only new content is written. Downstream jobs build the search index from these files.
+  Fetcher -> Parser [worker: links and text] : HTML | The parser extracts links from the page and makes each one canonical, so one page does not have many addresses.
+  Parser -> URL-seen [cache: Bloom filter and disk] : canonical URL | A Bloom filter at 10 bits per URL needs about 12 GB for 10 billion URLs. A false positive only skips a new URL.
+  URL-seen ~> URL frontier : new URLs | Only unseen URLs go back to the frontier, and the loop continues.
 example: Plan a crawl of 1 billion pages in 30 days and check what it needs.
 Step 1: rate. 30 days is 30 × 86,400 = 2,592,000 seconds. One billion pages in that time is 1,000,000,000 / 2,592,000 ≈ 386 pages per second.
 Step 2: concurrency. Each fetch takes about 300 ms in total (DNS cache hit, connection, response). By Little's law, the number of requests in flight is rate × time = 386 × 0.3 ≈ 116. In practice you run several hundred concurrent fetches to cover slow servers and timeouts.

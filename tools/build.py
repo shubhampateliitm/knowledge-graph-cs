@@ -100,7 +100,7 @@ def write_db(data, path):
                        [(owner, j, x["k"], x["t"], x["w"], x["u"], work_key(x), x.get("n", "")) for j, x in enumerate(r["refs"])])
         label = r.get("label") or r.get("n"); mech = r.get("m") or r.get("d")
         ptext = [" ".join([x["title"], x["when"]] + x["how"] + [x["used"]]) for x in pats.get(owner, [])]
-        db.execute("INSERT INTO search VALUES (?,?,?,?)", (owner, label, mech, "\n".join([p for ps in r["rd"].values() for p in ps] + ptext)))
+        db.execute("INSERT INTO search VALUES (?,?,?,?)", (owner, label, mech, "\n".join([p for k_, ps in r["rd"].items() if k_ != "arch" for p in ps] + ptext)))
     db.executemany("INSERT INTO edges VALUES (?,?,?,?)", [(e["s"], e["t"], e["k"], e["r"]) for e in data["edges"]])
     db.executemany("INSERT INTO side_links VALUES (?,?,?,?)", [(s["a"], s["b"], s["t"], s["r"]) for s in data["side"]])
     for i, t in enumerate(data["tours"]):
@@ -119,7 +119,7 @@ def write_db(data, path):
         db.executemany("INSERT INTO design_paragraphs VALUES (?,?,?,?)", [(d["id"], sec, j, p) for sec, ps in d["rd"].items() for j, p in enumerate(ps)])
         db.executemany("INSERT INTO design_sources VALUES (?,?,?,?,?,?,?)", [(d["id"], j, x["k"], x["t"], x["w"], x["u"], x.get("n", "")) for j, x in enumerate(d["refs"])])
         db.execute("INSERT INTO search VALUES (?,?,?,?)", ("design/" + d["id"], d["title"], d["category"] + " · " + (d["rd"].get("summary") or [""])[0],
-                                                           "\n".join(p for sec, ps in d["rd"].items() if sec not in ("diagram", "animation") for p in ps)))
+                                                           "\n".join(p for sec, ps in d["rd"].items() if sec not in ("diagram", "animation", "arch") for p in ps)))
     for i, p in enumerate(data["practice"]):
         db.execute("INSERT INTO practice VALUES (?,?,?,?,?)", (p["id"], i, p.get("pattern", ""), p.get("difficulty", ""), json.dumps(p, ensure_ascii=False)))
     for i, (name, t) in enumerate(data.get("templates", {}).items()):

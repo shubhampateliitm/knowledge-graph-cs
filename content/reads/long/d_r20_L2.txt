@@ -40,6 +40,13 @@ diagram:
               | worker thread pool (disk, DNS,    |
               | compression, big JSON)            |
               +-----------------------------------+
+flow:
+  Clients [client: 10000 connections] -> Kernel [svc: sockets and epoll] : data on a socket | When data arrives, the network stack puts that socket on the ready list in the kernel.
+  Kernel -> Event loop [worker: one thread] : k ready events | epoll_wait returns only the ready sockets, so the cost follows the ready sockets, not all watched ones.
+  Event loop -> Clients : read, handle, write | The handler reads, parses and writes the reply. If the send buffer is full it keeps the rest and waits for a writable event.
+  Event loop -> Worker pool [worker: disk DNS compression] : blocking or CPU-heavy work | Work that can block goes to a small pool of threads (libuv uses 4 by default), so the loop never waits.
+  Worker pool -> Event loop : result via eventfd | The result comes back through a wake-up channel that is registered in epoll like any other descriptor.
+  * Event loop: runs expired timers | After the events the loop runs timers that are due, then calls epoll_wait again with the time to the next deadline.
 example: Take a service with 10,000 client connections. Each client sends one small request every 10 seconds, so the total rate is 1,000 requests per second. Each request needs about 20 microseconds of CPU: parse, look up, build a reply.
 With one thread per connection, you have 10,000 threads. Even if the stack memory is mostly virtual, each thread has a kernel stack and scheduler state, and a small resident stack, so the cost is in the range of hundreds of megabytes. Each request wakes one thread, which means a context switch in and out (about 2 to 5 microseconds including cache effects, often more). The CPU time per request is 20 µs of work plus perhaps 5 µs of switching, which is fine, but the memory and the scheduler's work grow with every idle connection.
 With one event loop, the 10,000 connections cost one small state object each (a few kilobytes of buffers). The work is 1,000 × 20 µs = 20 ms of CPU per second, which is 2% of one core. The loop is idle in epoll_wait for the other 98%.
@@ -286,6 +293,13 @@ diagram:
                                     | object storage (S3 etc.)   |
                                     | immutable files, 3+ AZs    |
                                     +----------------------------+
+flow:
+  ETL cluster [worker: stateless writer] -> Object storage [store: immutable files] : PUT new Parquet file | A writer never edits a file in place. It writes new immutable files to object storage.
+  ETL cluster -> Catalog [db: metadata and log] : commit next log entry | The commit is one atomic conditional write to the log. Many small commits are slow, so writers batch data.
+  BI cluster [worker: stateless reader] -> Catalog : open latest version | The reader opens one table version and sees a consistent snapshot, even while writers work.
+  BI cluster -> Object storage : range GET footer + chunks | The reader reads the Parquet footer, then fetches only the column chunks that can match the filter.
+  BI cluster ~> Object storage : hedged GET | A request slower than the 95th percentile gets a second copy, because object store tail latency is long.
+  * BI cluster: local SSD cache warm | Local NVMe gives about 100 microseconds, against tens of milliseconds for the first byte from S3. A restart makes the cache cold.
 example: Consider a 100 TB analytics dataset. Queries run heavily for about 20 hours a week, using a cluster of 40 nodes at peak.
 Coupled design. Each node has about 8 TB of usable local disk, and data is stored with 3 copies, so 300 TB needs about 38 nodes, say 40. These nodes must run all the time, because they hold the data. At an illustrative price of $2 per node-hour, 40 nodes × 720 hours is 28,800 node-hours per month, about $57,600. Doubling query power means adding nodes and waiting for data to be rebalanced, which for terabytes takes hours.
 Separated design. The 100 TB are in object storage at about $0.023 per GB-month, so about $2,300 per month, and durability is built in. The 40-node cluster is started only when needed: 20 hours per week is about 87 hours a month, so 40 × 87 = 3,480 node-hours, about $6,960. The monthly total is about $9,300, one sixth of the coupled cost, with the same peak power. There is a catch: a cold start means cold caches, and the first queries read from S3. If the working set is 10 TB and each node reads at 2.2 GB/s with 32 connections, then 40 nodes load their share quickly, but the first pass is slower than a warm run.

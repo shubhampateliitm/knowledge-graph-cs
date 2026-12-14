@@ -148,6 +148,15 @@ diagram:
      direct deals  vs  header-bid line item  vs  exchange
                      |
          winner renders in the slot
+flow:
+  Prebid.js [client: in the page] -> Consent module [svc: TCF GPP or US string] : requestBids timeout 1000 | Prebid checks consent first. The module decides which bidders and user IDs are allowed.
+  Consent module -> Bidders [ext: A 320 B 480 C 250 ms] : bid request | Prebid sends one request to every allowed bidder at once. Each bidder has its own host, so the calls run in parallel.
+  Prebid.js ~> Prebid Server [svc: OpenRTB fan-out] : one request | In the server-side design the client sends a single call, and the server does the fan-out.
+  Prebid Server -> Bidders : OpenRTB per bidder | The server builds one OpenRTB request for each bidder and calls them with a time budget.
+  Bidders -> Prebid.js : bids: price + creative | Each answer is turned into a common bid object, checked against the floor and adjusted.
+  Bidders -x> Prebid.js : bid arrives at 1150 ms | The auction closed at 1000 ms, so this bid is thrown away whatever its price. The timeout trades revenue for page speed.
+  Prebid.js -> Ad server [ext: ad slot targeting] : hb_pb=1.80 hb_adid | Prebid picks the best bid and rounds it to a price bucket. Then it sets targeting keys on the ad server request.
+  Ad server -> Prebid.js : render hb_adid | The Prebid line item competes with direct deals and exchange demand. If it wins, Prebid draws the winning creative in the slot.
 example: A page has one banner slot and a timeout of 1,000 ms. Five bidders answer as follows. A bids $1.20 at 320 ms. B bids $1.85 at 480 ms. C bids $0.90 at 250 ms. D bids $2.10 at 1,150 ms. E returns no bid. The auction closes at 1,000 ms, so D is dropped although it is the highest price. The best remaining bid is B at $1.85.
 Price granularity is "medium": $0.10 steps up to $20. Prebid rounds $1.85 down to $1.80, so it sets `hb_pb=1.80`, `hb_bidder=B`. The ad server has a line item with the rule `hb_pb = 1.80` and a rate of $1.80. A direct line item for a campaign is priced at $1.60 with equal priority, and the exchange's dynamic demand returns $1.70. The Prebid line item at $1.80 wins. The publisher is paid B's real bid of $1.85 in the first-price model, but the ad server saw only $1.80, so the 5 cents is "bucket leakage". A finer granularity ($0.01 steps) removes this loss but needs about 2,000 line items for a $0 to $20 range instead of 200, which makes the ad server slower to configure.
 Now the timeout cost. Suppose the median bidder responds in 300 ms and the 90th percentile response is 900 ms. A timeout of 1,000 ms captures about 90% or more of the bids. Reducing it to 500 ms speeds up the page by up to 500 ms for pages where slow bidders hold the auction open, but may lose perhaps 30 to 40% of the bids, mostly from the partners that tend to bid the highest because they run heavier models. The right number comes from your own logs: plot revenue and page speed against timeout and look for the knee.
@@ -504,6 +513,14 @@ diagram:
           +-----------------------------------------------------+
                            |
                            v   continuous backup to S3
+flow:
+  Clients [client: SQL] -> Writer instance [svc: SQL engine + buffer pool] : transaction | Only one writer exists. It changes pages in memory and creates redo log records.
+  Writer instance -> Cluster volume [db: 6 copies in 3 AZs] : redo log records only | The engine never writes pages to storage. Each record goes to all six nodes of the 10 GB segment that owns the page.
+  Cluster volume -> Writer instance : ack from 4 of 6 | The record is durable when four of six nodes acknowledge. Nodes apply the log to pages in the background.
+  Writer instance ~> Reader instances [svc: up to 15] : redo stream | Readers use the same volume. They apply the log only to pages in their own cache. Lag is typically tens of milliseconds.
+  Reader instances -> Cluster volume : page read | A page that is not in the cache is read from one storage node, which has all records up to the needed log position.
+  Cluster volume ~> S3 backup [store: continuous backup] : backup | The volume is backed up to S3 all the time.
+  * Cluster volume: AZ-a lost | Four of six copies remain, so writes still reach the write quorum of 4. A lost zone plus one node loses no data.
 example: Take one small transaction that changes one 16 KB page. In a classic mirrored MySQL setup the engine writes the redo log, the binary log, the changed page, and a second copy of the page for the double-write buffer. Each of these goes to the primary volume and is copied to a standby in another zone, in sequence. A rough count of data is 16 KB × 2 for the page and its double-write copy, and then all of this twice for the mirror, so over 64 KB cross the network, plus the log and the metadata, in several ordered steps. In Aurora the engine creates a redo record of perhaps 200 bytes. It sends it in parallel to six nodes: 6 × 200 B = 1.2 KB. That is about 50 times fewer bytes, and there are no ordered steps because the six writes are parallel. The Aurora paper reported that a write-heavy benchmark ran about 35 times more transactions in the same time than mirrored MySQL, with roughly eight times fewer I/Os per transaction; the exact figures depend on the workload.
 Now the latency of a commit. The six acknowledgements arrive after 0.9, 1.0, 1.1, 1.2, 1.3 and 9.0 ms (the last node has a slow disk). The writer waits for the fourth fastest, which arrives at 1.2 ms. If it had to wait for all six, the commit would take 9.0 ms. Because only four out of six are needed, a slow or failing node does not set the latency. This is how a quorum cuts tail latency.
 Now failures. Normal state: 6 healthy copies. A whole zone fails: 4 copies remain, writes need 4, so writes continue with no pause (but no spare). One more node in the other zones fails: 3 copies remain; writes stop, since 3 is below 4, but reads work with a read quorum of 3, no data is lost, and the missing copies are rebuilt from the surviving ones within seconds. Only when 4 of 6 copies are lost at once (for example two zones) is data at risk.
@@ -581,6 +598,14 @@ diagram:
             v                   ... after maxReceiveCount tries
         consumer -> work -> DeleteMessage
                                 -> message goes to dead-letter queue
+flow:
+  Producer [client: orders service] -> SQS queue [queue: 3 AZs] : SendMessage | SQS stores the message on many servers in several Availability Zones before it returns success.
+  SNS topic [topic: orders] ~> SQS queue : filtered copy | A common pattern: SNS sends a copy to each consumer's own queue. SNS splits the stream and SQS buffers it.
+  Consumer [worker: your code] -> SQS queue : ReceiveMessage long poll | The consumer asks for messages. SQS returns them with a receipt handle and hides them for the visibility timeout.
+  SQS queue -> Consumer : message hidden 30 s | The message is not removed. It is only hidden while the consumer works.
+  Consumer -> SQS queue : DeleteMessage at t=12 | Only now is the message gone. Delivery is at least once, so consumers must be idempotent.
+  Consumer -x> SQS queue : no delete by t=30 | The timer ends and the message is visible again with ReceiveCount 2. Another consumer can receive it.
+  SQS queue -> Dead-letter queue [queue: redrive policy] : after maxReceiveCount | With maxReceiveCount 5, the sixth receive moves the message to the dead-letter queue instead of delivering it.
 example: A queue holds image-processing jobs. The average job takes 20 seconds, but 5% of jobs take longer than 30 seconds because they are large. The visibility timeout is the default 30 seconds. About 5% of jobs therefore return to the queue while a first consumer is still working. If 1,000,000 messages arrive per day, about 50,000 are delivered a second time while the first run continues, and the second run may also be slow, so the waste can be larger. If the results are written twice, you may get duplicate output or double billing.
 There are two fixes. The first is to set the timeout longer than the slowest job, for example 120 seconds. This is simple, but a crashed consumer now delays the retry by 2 minutes. The second is a heartbeat: set the timeout to 30 seconds and extend it by 30 seconds every 20 seconds while the job runs. Then a crash delays the retry by at most 30 seconds, and a long job is never duplicated. Both need an idempotent consumer in any case, for example by writing the result with the message ID as the key, so a repeated delivery overwrites the same result.
 ```python

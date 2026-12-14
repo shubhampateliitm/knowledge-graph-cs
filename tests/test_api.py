@@ -99,7 +99,7 @@ class API(unittest.TestCase):
     def test_sections_match_parser(self):
         sys.path.insert(0, os.path.join(ROOT, "tools")); sys.path.insert(0, os.path.join(ROOT, "server"))
         import kg, server
-        self.assertEqual(tuple(kg.SECTIONS), tuple(server.SECTIONS))
+        self.assertEqual(tuple("arch" if s == "flow" else s for s in kg.SECTIONS), tuple(server.SECTIONS))
         self.assertEqual(tuple("arch" if s == "flow" else s for s in kg.DESIGN_SECTIONS), tuple(server.DESIGN_SECTIONS))  # the server serves the compiled flow as "arch"
         # every new section that exists in the content comes back from the API, in reading order
         data = kg.load()

@@ -309,6 +309,14 @@ diagram:
    | [AM: Spark driver] -----+----+    | [executor 22GB] [executor]  |
    |       |  (4) start container in B |   ^ killed if over limit    |
    +-------+-------------------------->+-----------------------------+
+flow:
+  Client [client: submits the app] -> ResourceManager [svc: scheduler and queues] : submit application | The ResourceManager places the app in a queue. It then allocates the first container, for the ApplicationMaster.
+  ResourceManager -> NodeManager A [worker: runs the AM] : start AM container | The NodeManager downloads the files and starts the ApplicationMaster. In Spark cluster mode it holds the Spark driver.
+  NodeManager A -> ResourceManager : ask 10 x 22 GB / 5 vcores | The ApplicationMaster asks for containers, with a preferred host, else rack, else any node.
+  NodeManager B [worker: runs executors] ~> ResourceManager : heartbeat every 1 s | Each heartbeat reports free space. The scheduler usually allocates when a heartbeat shows room.
+  ResourceManager -> NodeManager A : containers on node B | The ResourceManager returns containers. Each one is a lease signed with a token.
+  NodeManager A -> NodeManager B : start container | The ApplicationMaster contacts the NodeManager of each container directly and starts its process there.
+  * NodeManager B: kills big container | The NodeManager watches each container. When memory goes over the container size, it kills the container.
 example: A team runs Spark on a 20-node YARN cluster. Each node has 128 GB of memory and 32 cores. The administrator sets `yarn.nodemanager.resource.memory-mb` to 112 GB and `cpu-vcores` to 30, leaving 16 GB and 2 cores for the operating system, the NodeManager and the HDFS DataNode. The minimum allocation is 1 GB.
 Step 1, container size. The job asks for executors with `spark.executor.memory = 20g` and `spark.executor.cores = 5`. Spark adds memory overhead for non-heap use (Python workers, network buffers): by default the larger of 384 MB and 10% of executor memory, here 2 GB. So each executor requests a 22 GB container. That is already a multiple of 1 GB, so no rounding is needed.
 Step 2, packing. Per node, 112 / 22 = 5.09, so 5 executors fit, using 110 GB and leaving 2 GB idle. The cores are 5 × 5 = 25 of 30 vcores. With the default memory-only calculator, YARN would happily place a sixth executor if memory allowed, even with no vcores left; with the DominantResourceCalculator, both limits count. Across 20 nodes the cluster holds 100 executors and 500 cores. One container on one node is used by the AM (the driver, say 4 GB plus overhead), so in practice 99 executors fit if the driver shares a node with executors.

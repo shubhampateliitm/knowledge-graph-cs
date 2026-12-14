@@ -119,6 +119,15 @@ diagram:
                        (same-weekday baseline)
                                   |
                   alert -> owner (from lineage) + tables at risk
+flow:
+  Source [ext: data producer] -> Ingest job [worker: schema + freshness] : batch of rows | The cheapest place to check is the entrance, where data is close to its producer and the owner is known.
+  Ingest job -> Raw table [lake: raw] : checked rows | Each layer trusts only what the previous step has checked.
+  Raw table -> Clean job [worker: row rules] : rows | Row rules look at each row alone: not null, in a range, in an allowed set.
+  Clean job -> Silver table [lake: silver] : valid rows | Good rows go on to the next layer, where table rules check unique keys, counts and sums.
+  Clean job -x> Quarantine table [lake: bad rows + reason] : bad row | A rule about a few rows drops or quarantines them and lets the rest through. A critical rule can fail the whole job.
+  Ingest job ~> Metrics store [db: rows nulls quantiles age] : table metrics | Each step writes row count, null rate, distinct count, quantiles and time since last update.
+  Metrics store -> Anomaly monitor [worker: median +/- k MAD] : same-weekday history | The baseline for a Monday comes from earlier Mondays. Median and MAD stop one bad day from widening the limits.
+  Anomaly monitor -> Data owner [user: found by lineage] : alert + tables at risk | The alert goes to the owner found from lineage, with the tables that depend on the bad one.
 example: Monitor the daily row count of an impressions table. The last 8 Mondays gave (in millions of rows) 102, 98, 105, 101, 99, 103, 100 and 97. Sorted: 97, 98, 99, 100, 101, 102, 103, 105; the median is (100 + 101) / 2 = 100.5. The absolute distance of each value from 100.5 is 1.5, 2.5, 4.5, 0.5, 1.5, 2.5, 0.5 and 3.5; sorted: 0.5, 0.5, 1.5, 1.5, 2.5, 2.5, 3.5, 4.5; the median distance (the MAD) is (1.5 + 2.5) / 2 = 2.0. The MAD scaled by 1.4826 estimates the standard deviation of a normal variable, so sigma is about 2.97. Today is Monday with 81 million rows: z = (81 − 100.5) / 2.97 ≈ −6.6, far outside a limit of 3 or 4, so the alert fires. A day with 95 million gives z ≈ −1.9 and passes. A mean and standard deviation of the same eight values would give 100.6 and 2.7, nearly the same, but if one history day had been an outage with 40 million, the plain standard deviation would jump above 20 and hide today's failure, while the MAD hardly moves.
 Now count the cost of false alarms. A table of 2,000 monitored metrics, each tested daily at a limit of 3 sigma (a two-sided tail of 0.27% for normal data), produces about 2,000 × 0.0027 ≈ 5 false alerts every day. People will stop reading them within a week. At a limit of 4 sigma the tail is 0.0063%, about 0.13 false alerts a day, one per week, though small real problems are missed. This is the multiple-testing problem from hypothesis testing, and it is why serious monitors tune the limit by the number of checks and group related alerts.
 The same table can have row-level rules in a declarative pipeline:
@@ -377,6 +386,15 @@ diagram:
 
    erasure coding RS(6,3):  d1 d2 d3 d4 d5 d6 | p1 p2 p3
    any 6 of the 9 cells rebuild the block group: 1.5x storage
+flow:
+  Client [client: HDFS] -> NameNode [svc: namespace + block map] : create file | The NameNode keeps the directory tree and the block map in memory. It checks permissions.
+  NameNode -> Client : 3 DataNodes for block 1 | Rack awareness: the first copy on the writer's node, the second on another rack, the third on another node of that rack.
+  Client -> DataNode A [worker: rack 1] : 64 KB packets | The client opens a pipeline and sends the data in packets to the first DataNode.
+  DataNode A -> DataNode B [worker: rack 2] : forward packets | Each DataNode forwards the packets to the next one. Acknowledgements flow back along the chain.
+  DataNode B -> DataNode C [worker: rack 2] : forward packets | The third copy sits on another node of the second rack, so one lost rack loses no block.
+  NameNode -> JournalNodes [log: 3 edit log nodes] : edit log entry | Every change goes to the edit log and to a shared journal, so the standby can take over.
+  DataNode C -x> NameNode : heartbeat stops | DataNodes send a heartbeat every 3 seconds. After about 10.5 minutes of silence the node is declared dead.
+  NameNode -> DataNode A : copy missing blocks | The NameNode finds blocks with too few replicas and orders surviving nodes to copy them.
 example: Store a 1 GB file in HDFS with 128 MB blocks and replication 3. The file has 8 blocks and so 24 replicas. The NameNode keeps 1 file object and 8 block objects, about 9 × 150 B = 1.4 KB. Compare 10 million small files of 1 MB each (10 TB in total). Each is one file and one block, so 20 million objects, about 3 GB of NameNode memory, and a job that opens each file does 10 million NameNode calls. The same 10 TB in 128 MB blocks is about 80,000 blocks, tens of megabytes of metadata. This is the small-files problem, and the reason lakehouse engines compact files to 128 MB to 1 GB.
 Now the cost of durability for 1 PB of data. With 3x replication you buy 3 PB of raw disk. With RS(6,3) you buy 1.5 PB. At 20 TB per disk the saving is 75 disks, plus the servers, power and space around them. The price is reconstruction. If a node with 10 TB dies, replication repairs by copying 10 TB from other nodes. Erasure coding reads 6 × 10 = 60 TB across the network to rebuild the same 10 TB. With 1,000 nodes sharing the work, each reads about 60 GB, which takes under a minute of link time at 10 Gbit/s. In a small cluster, or with a busy network, the same repair can saturate the links and slow every job.
 Next, the failure arithmetic. A cluster has 1,000 nodes, each with an annual failure probability of 5%, so about 50 node failures a year, roughly one a week. A node fails in a given hour with probability 0.05 / 8,760 ≈ 5.7 × 10⁻⁶. Suppose one replica of a block is lost. The block is lost for good only if both other replicas also fail before the repair ends. If repair takes 1 hour, that chance is about (5.7 × 10⁻⁶)² ≈ 3 × 10⁻¹¹ for each affected block. If repair takes 24 hours, each probability is 24 times larger and the product 576 times larger, about 2 × 10⁻⁸. With millions of blocks per failed node, that is no longer negligible, which is why repair speed and rack-aware placement matter as much as the number of copies.
@@ -625,6 +643,14 @@ diagram:
                                +----- feedback -- [motors] --> world
    safety layer (independent): limits, watchdog, emergency stop
    simulation: same stack runs on a physics model for tests, training
+flow:
+  Sensors [worker: camera lidar IMU] -> State estimator [model: Kalman or particle] : raw readings | Sensors run at different rates: camera 30 Hz, lidar 10 Hz, IMU 500 Hz, encoders 100 Hz, GPS 5 Hz. The estimator fuses them.
+  State estimator -> Task planner [svc: 0.1-1 Hz] : pose + map + objects | The estimator gives one picture of the robot and the world. The task planner decides what to do next, slowly.
+  Task planner -> Motion planner [svc: route and motion] : goal | The motion planner turns the task into a route and a path through space.
+  Motion planner -> Controller [worker: PID or MPC] : trajectory (10 Hz) | The trajectory is a list of positions to follow, sent ten times each second.
+  Controller -> Motors [ext: actuators] : torque (1 kHz) | The controller sends torque commands a thousand times each second, the fastest loop in the stack.
+  Motors ~> State estimator : feedback | The motors move the robot in the world. New sensor data and feedback return to the estimator, so the loop closes.
+  Safety layer [svc: limits and watchdog] -x> Motors : emergency stop | An independent safety layer checks limits and a watchdog. It can stop the motors without asking the planners.
 example: One-dimensional fusion. A robot on a rail estimates its position. The current estimate is x = 10.0 m with variance P = 4 m² (standard deviation 2 m). A GPS-like sensor reports z = 12.0 m with variance R = 9 m² (standard deviation 3 m). The Kalman gain is K = P / (P + R) = 4 / 13 ≈ 0.31. The new estimate is 10.0 + 0.31 × (12.0 − 10.0) = 10.62 m. The new variance is (1 − K) × P = 0.69 × 4 ≈ 2.77 m², so the fused estimate (standard deviation 1.66 m) is better than either source. The filter trusted the more certain source more. If the robot then moves with velocity noise Q = 1 m² for one step, the variance grows to 3.77 before the next measurement.
 Now a latency budget for a car. At 20 m/s (72 km/h), perception, planning and control together take 100 ms from the moment of sensing. In 100 ms the car travels 2 m, so any object seen is already 2 m behind in reality, and a planner must predict forward. The stopping distance adds a reaction time and a braking distance: with 0.5 s of reaction, the car moves 10 m; braking at 6 m/s² takes v² / (2a) = 400 / 12 ≈ 33 m. The total is about 43 m, and every extra 100 ms of latency adds 2 m. This is why perception and control run on dedicated hardware with bounded latencies, and why the loop must be fast.
 The loop rates make a hierarchy. A motor controller at 1 kHz has 1 ms for each cycle. A state estimator at 100 Hz, a motion planner at 10 Hz and a task planner at 1 Hz or slower, each wrapped around the faster one. If the 10 Hz planner misses one cycle, the 1 kHz controller keeps following the last trajectory for another 100 ms, which is safe only if the trajectory is valid for that time. A good design lets each layer fail softly into the layer below it.
@@ -804,6 +830,16 @@ diagram:
    |  server API  <---- push hint (APNs / FCM) ---> |
    +------------------------------------------------+
    app open: WebSocket/SSE live changes; app closed: push wakes sync
+flow:
+  UI [client: app screens] -> Local DB [db: SQLite source of truth] : save message + outbox row | The user taps send. The app writes to the local database first, so the screen shows the message at once.
+  Local DB -> UI : observe (Flow or Combine) | The screens only watch the local database. They never wait for the network.
+  Local DB -> Sync worker [worker: WorkManager or BGTask] : drain outbox in order | A background worker takes outbox rows in order and sends them to the server.
+  Sync worker -> Server API [svc: sync API] : POST /messages | The request carries an Idempotency-Key uuid, so the server can accept a repeated send safely.
+  Sync worker -x> Server API : POST fails | The call fails, so the worker retries after 1 s, 2 s, 4 s and so on, each time multiplied by a random factor.
+  Server API ~> Push [ext: APNs or FCM] : push hint | When the app is closed, the server sends a small push message. It only tells the app to sync.
+  Push ~> Sync worker : wake up | The push wakes the sync worker. While the app is open, a WebSocket or SSE brings live changes instead.
+  Sync worker -> Server API : GET /changes?cursor=abc | The worker asks for changes after its last cursor.
+  Sync worker -> Local DB : page + new cursor | The page and the new cursor are saved in one transaction, so the cursor never runs ahead of the data.
 example: A chat user goes into a tunnel and sends three messages. Each message is inserted into the local `messages` table with a new UUID and status `pending`, and into the outbox; the three bubbles appear on the screen at once with a clock icon. The worker tries to send the first, fails after a timeout of 10 s, and schedules a retry after about 1 s with random jitter between 0 and 1 s. It fails again and waits up to 2 s, then up to 4 s, with a cap of, say, 5 minutes. When the network returns, the first request is sent with its UUID as the idempotency key. The response is lost in a weak signal, so the worker sends the same request again; the server sees the same key and returns the stored result without inserting a second message. The server's answer carries a server ID and a timestamp, and the client replaces the pending status with `sent`. The order of the messages follows the server sequence, so the order is the same on every device.
 Now the pagination problem. A feed has 10,000 items, newest first, 20 per page. With offset paging, page 2 is `OFFSET 20`. After the client loads page 1, 5 new items arrive; page 2 at `OFFSET 20` now starts 5 items earlier, so the client sees 5 items twice. With a cursor, the server returns the last item's sort key and ID, and the next query continues after it:
 ```sql

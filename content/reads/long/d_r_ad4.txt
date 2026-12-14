@@ -53,6 +53,17 @@ diagram:
   +--------------+  sum events in the closed window,
   | rollup job   |  then save new total + lastRollupTs
   +--------------+
+flow:
+  Client [client: any service] -> Counter service [svc: counter API] : AddCount name +1 token | The write carries an idempotency token, so a retry after a timeout does not count twice.
+  Counter service -> Event log [log: by time bucket and id] : store event | The event is stored as a durable record. The call returns once the event is safe, without waiting for a rollup.
+  Counter service -> Rollup queue [queue: in memory by hash] : trigger with name only | The same counter always goes to the same queue by hash, and repeated triggers are merged.
+  Rollup queue -> Rollup job [worker: batch of counters] : batch of counters | A batch of counters is rolled up in parallel.
+  Rollup job -> Count store [db: total + lastRollupTs] : new total + checkpoint | The job sums events in the closed window and saves the new total with a checkpoint time.
+  Client -> Counter service : GetCount name | A read returns the last stored total and also sends a trigger, so a counter that is read often stays fresh.
+  + Counter service -> Count store : read total
+  + Counter service -> Rollup queue : trigger
+  Counter service -> Client : total, stale by seconds | The answer can be a few seconds old, which is fine for ad counts.
+  * Rollup queue: trigger lost | A crash of the in-memory queue can lose a trigger. The counter stays stale until someone reads it again.
 example: Take an illustrative case. An ad system limits each user to 3 impressions of campaign C per day. Say there are 20 million impressions per hour at peak, which is about 5,600 per second.
 Step 1: A server serves an impression and writes the event: counter "u77:C", delta +1, event time 10:00:00.200, token "t-9f31". The event store saves it under the time bucket 10:00 and one of 4 event buckets, chosen from the counter name.
 Step 2: The network drops the acknowledgement. The server retries with the same token "t-9f31". The store sees the same event key and keeps one record. A naive INCR would now show 2 for a user who saw one ad. The logged version shows 1.
@@ -154,6 +165,14 @@ diagram:
   id "u42" -> { "pref:lang" -> bytes
               , "pref:theme" -> bytes
               , "seen:t100" -> bytes }   (sorted by key)
+flow:
+  Apps [client: Java and Python apps] -> Data Gateway [gateway: namespace profiles] : GetItems | Apps name a namespace, not a database. The gateway checks auth and limits and reads the namespace config.
+  Data Gateway -> EVCache [cache: reads in front] : read first | The cache is tried first. Only the gateway writes, so it can keep the cache correct.
+  Data Gateway -> Cassandra [db: id and key] : read on miss | On a miss the gateway falls back to Cassandra, where all items of one id sit together in key order.
+  Apps -> Data Gateway : PutItems + token | Each write carries an idempotency token, so a retry or a hedged request does not write twice.
+  Data Gateway -> Chunk store [store: big values] : chunks over 1 MiB | Large items are staged as chunks first. Then the metadata is committed, so a reader never sees half an item.
+  Data Gateway -> Cassandra : id key metadata | Small items and the metadata of large items go to Cassandra.
+  * Data Gateway: backend changed | The platform team can move a namespace to another store without app changes: write to both, copy, compare, then switch reads.
 example: Take an illustrative profile service with 50 million ids, each holding about 20 items of 200 bytes. The total is about 50 million times 4 KB, so 200 GB. The team asks the platform for a namespace called `profiles`.
 Step 1: The platform team creates the namespace. Primary store: Cassandra in 2 regions, local consistency, "read your writes". Cache: EVCache with a 180 second time to live. Limits: 5,000 requests per second, page size 1 MiB.
 Step 2: The app writes. It calls `PutItems(namespace=profiles, id=u42, items=[(pref:lang, "hi")], token=T1)`. The service hashes `u42` to choose a Cassandra partition, writes the row `(u42, pref:lang)`, and invalidates the cache entry. The reply is lost on the network, so the app retries with the same token T1. The service sees T1 on the same write and applies it once.
@@ -252,6 +271,14 @@ diagram:
         | Iceberg table      |-----------------> next workflow
         | + change table     |                   reads only new
         +--------------------+                   files
+flow:
+  User [client: SDK or UI] -> Maestro server [svc: workflow engine] : POST /api/v3/workflows | The user pushes a workflow definition. Each push creates a new version, and a trigger starts an instance.
+  Maestro server -> Spark job [worker: step runs here] : start step | The engine runs steps in DAG order but does not compute. It hands the work to Spark, a container or a pod.
+  Spark job -> Iceberg table [lake: data + change table] : write data files | The step writes the table. A change table keeps only references to the new data files.
+  Iceberg table -> Signal service [svc: event hand-off] : table X has new data | The signal tells other teams, who do not know this schedule, that new data exists.
+  Signal service -> Next workflow [svc: other team] : trigger start | The next workflow starts on the signal, not on a clock.
+  Next workflow -> Iceberg table : read only new files | It reads the change table and processes only the new files, with no lookback window.
+  Spark job -x> Maestro server : step failed | A failed step is retried by policy, or the user restarts from the failed step.
 example: Take an illustrative ad data pipeline. Raw impressions land in an Iceberg table `imps_raw`, about 2 billion rows per day. A daily aggregate job builds `imps_by_campaign`. Late data is common: 3% of rows arrive up to 2 days after the event.
 Step 1: Without incremental processing the job reads the last 3 days every night, 6 billion rows, to catch late rows. The run takes 90 minutes on a fixed cluster.
 Step 2: With the Maestro and Iceberg approach, the change table for `imps_raw` records which data files were added since the last snapshot the downstream job saw. A nightly run now sees files with about 2 billion new rows (the new day) plus 3% late rows, about 60 million. The job reads about 2.06 billion rows, about a third of the earlier reading. If the run time follows the rows read, it drops from 90 to about 31 minutes (illustrative).

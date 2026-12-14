@@ -40,7 +40,15 @@ The goal is learning: the reader should understand the system, and still remembe
 - Check a design flow: `python3 tools/checkflow.py <file> --show`. Patterns are checked by the build.
 - The brief for helper agents is `content/design/FLOW.md`; the gold example is `content/design/flows/gold.txt`.
 
+## Deep reads
+
+A deep read may have a `flow:` section next to its `diagram:`. The page then shows the architecture diagram
+("How the parts connect") in place of the ASCII drawing; the ASCII stays in the file. Only diagrams of 3 or more
+parts that send messages are converted. Brief: `content/reads/FLOW_READS.md`; batch files: `content/reads/flows/`;
+check and merge with `python3 tools/checkflow.py [--merge] <file> --reads`.
+
 ## What stays as text
 
 - Object-oriented design questions keep their ASCII class diagrams (a class diagram is not a request flow).
-- Deep reads keep their small ASCII mechanism diagrams.
+- Deep-read diagrams that are memory layouts, formats, trees, curves, timelines or formulas stay ASCII: boxes and
+  arrows would lose their point. Each batch file lists those skips with a reason.

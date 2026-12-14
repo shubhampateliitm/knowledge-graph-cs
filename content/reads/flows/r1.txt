@@ -1,0 +1,161 @@
+# Batch r1: deep-read flows
+
+# skip pytorch: one process; dispatcher and kernels, no real parts
+# skip jax: transforms of one program, not parts that send messages
+# skip hf: file loading steps, layout of files
+# skip xgboost: tree-building math, no parts
+# skip vllm: block layout and one scheduler step
+# skip llamacpp: file format and quantization block layout
+# skip sglang: a prefix tree of data
+# skip duckdb: one in-process engine, no message parts
+# skip polars: one query plan inside one process
+# skip velox: library inside a worker, only 2 to 3 parts
+# skip mysql: B+tree and record layout
+# skip rocksdb: LSM levels, a data structure
+# skip neo4j: record layout in two stores
+# skip pgvector: index and heap inside one database
+
+@@ mcp
+flow:
+  Host app [client: one client per server] -> Local server [svc: stdio subprocess] : tools/list | At start-up the host lists the tools of each server. A local server is a subprocess that speaks newline-delimited JSON-RPC.
+  Host app -> Load balancer [lb: plain load balancer] : POST /mcp tools/list | A remote server uses Streamable HTTP. Every request is self-contained, so a plain load balancer can pick any instance.
+  + Load balancer -> Remote server [svc: many instances] : tools/list
+  Model [model: LLM] -> Host app : tool call | The model never talks to a server. The host maps the call to the right client and applies its approval policy.
+  Host app -> Local server : tools/call | The host sends tools/call. An error inside the tool comes back as a normal result with isError true, so the model can retry.
+  Host app -x> Load balancer : no valid token | A remote server uses OAuth 2.1. A request without a valid token gets 401 and a pointer to the protected-resource metadata.
+  Load balancer -> Remote server : tools/call with token | The client gets a token bound to this server and repeats the call. Any instance can answer it.
+  Remote server -> Host app : input_required + state | The server asks for user input and keeps no memory. The host shows the form and retries with the answer and the same requestState.
+
+@@ mlflow
+flow:
+  Training job [worker: start_run and log_model] -> Tracking server [svc: FastAPI and UI] : REST: params and metrics | The client logs settings, metrics at each step and files to the tracking server over a REST API.
+  Tracking server -> Backend store [db: Postgres runs and metrics] : metric rows | Small structured records go here. A metric is a row of run, key, value, timestamp and step.
+  Tracking server -> Artifact store [store: S3 path per run] : model files | Large files go under a path per experiment and run. The server can proxy uploads, so jobs need no cloud credentials.
+  Tracking server -> Model registry [svc: names and versions] : register ctr v7 | Registering a model under a name creates the next version, linked to the run that made it.
+  * Model registry: champion points to v7 | Promotion moves an alias. Rollback moves it back. Both are one API call, and the serving code does not change.
+  Scoring service [svc: serving or batch] -> Model registry : load ctr@champion | The service loads by alias. The registry resolves it to the version the alias points to now.
+  Scoring service -> Artifact store : MLmodel and model files | The model directory has an MLmodel file, a signature and environment files, so any tool that knows pyfunc can load it.
+
+@@ feast
+flow:
+  Feature repo [client: Python definitions] -> Registry [db: file or SQL] : feast apply | Apply checks the definitions and writes them to the registry. Every training job and server reads it.
+  Training job [worker: entity_df with labels] -> Offline store [lake: BigQuery or Spark] : get_historical_features | An as-of join takes the newest row not after the event time and not older than the TTL. No match gives null.
+  Offline store -> Online store [cache: Redis or Dynamo] : materialize latest per key | Materialize copies the newest row for each entity key into the online store, with its event timestamp.
+  Model service [svc: prediction request] -> Online store : get_online_features | The service reads one value per feature per entity. The same TTL rule as in training applies.
+  Stream job [worker: Flink or Spark] ~> Online store : push new values | A push source writes new values within seconds. Without it, online values are only as new as the last materialization.
+  Online store -x> Model service : null (older than TTL) | A value older than the TTL comes back as null. Null means unknown, which is better than a stale value.
+
+@@ spark-sss
+flow:
+  Driver [svc: plans micro-batch 42] -> Kafka topic [topic: partitions 0..N] : latest offsets? | The driver asks the source for its newest offset in each partition. maxOffsetsPerTrigger can cap the range.
+  Driver -> Checkpoint dir [store: offsets and commits] : write offsets/42 | The plan of the batch is written first, as a write-ahead log. It is durable before any work starts.
+  Driver -> Executors [worker: scan shuffle agg] : run batch 42 | The batch runs as a normal Spark job on that offset range.
+  + Executors -> Checkpoint dir : restore v41 save v42
+  Executors -> Delta sink [lake: Delta table] : write batch 42 | The sink writes the output. Delta records the query ID and batch ID in its transaction log.
+  Driver -> Checkpoint dir : write commits/42 | The commit file is written last. Offsets 42 without commits 42 means the batch is not finished.
+  * Driver: restart after crash | The crash came after the sink write and before commits/42. The restart finds offsets/42 without commits/42.
+  Driver -x> Delta sink : re-run batch 42 | The batch runs again with the same offsets. Delta sees batch 42 of this query already committed and skips it.
+
+@@ hdfs
+flow:
+  Client [client: HDFS client] -> NameNode [svc: namespace and block map] : create /logs/a.parquet | The NameNode keeps metadata only, all in memory. File data never passes through it.
+  NameNode -> Client : block 7 -> DN1 DN4 DN5 | The rack-aware policy puts one replica near the writer and two on one other rack.
+  Client -> DataNode 1 [store: rack A] : 64 KB packets | The client sends data straight to the first DataNode in 64 KB packets. A CRC32C checksum covers each 512 bytes.
+  DataNode 1 -> DataNode 4 [store: rack B] : forward packets | Each DataNode stores a packet and forwards it to the next one.
+  + DataNode 4 -> DataNode 5 [store: rack B] : forward packets
+  DataNode 5 -> DataNode 4 : ack | Acknowledgements flow back along the same chain. The client keeps a window of packets in flight.
+  DataNode 1 ~> NameNode : heartbeat every 3 s | Each DataNode sends a heartbeat every 3 seconds and a full block report every 6 hours.
+  NameNode -> Journal nodes [log: 3 JournalNodes] : edit log entry | Every namespace change goes to 3 JournalNodes. The NameNode continues when a majority (two) acknowledge.
+  Journal nodes -> Standby NameNode [svc: replays the edits] : edits | The standby keeps an up-to-date copy of the namespace. It can take over within seconds.
+  DataNode 4 -x> NameNode : heartbeats stop | After about 10.5 minutes without heartbeats the node is dead. The NameNode schedules new copies of blocks with fewer than three replicas.
+
+@@ yarn
+flow:
+  Client [client: submits the app] -> ResourceManager [svc: scheduler and queues] : submit application | The ResourceManager places the app in a queue. It then allocates the first container, for the ApplicationMaster.
+  ResourceManager -> NodeManager A [worker: runs the AM] : start AM container | The NodeManager downloads the files and starts the ApplicationMaster. In Spark cluster mode it holds the Spark driver.
+  NodeManager A -> ResourceManager : ask 10 x 22 GB / 5 vcores | The ApplicationMaster asks for containers, with a preferred host, else rack, else any node.
+  NodeManager B [worker: runs executors] ~> ResourceManager : heartbeat every 1 s | Each heartbeat reports free space. The scheduler usually allocates when a heartbeat shows room.
+  ResourceManager -> NodeManager A : containers on node B | The ResourceManager returns containers. Each one is a lease signed with a token.
+  NodeManager A -> NodeManager B : start container | The ApplicationMaster contacts the NodeManager of each container directly and starts its process there.
+  * NodeManager B: kills big container | The NodeManager watches each container. When memory goes over the container size, it kills the container.
+
+@@ mongodb
+flow:
+  Application [client: driver] -> mongos [gateway: router] : insert with shard key | The shard key splits a collection into chunks, key ranges of up to 128 MB. The router sends the write to one shard.
+  mongos -> Config servers [db: chunk to shard map] : routing table | The config servers store the routing table. The router caches it.
+  mongos -> Shard A primary [db: replica set] : write, w majority | The primary journals the write in group commits, every 100 ms by default.
+  Shard A primary -> Secondary 1 [db: pulls the oplog], Secondary 2 [db: pulls the oplog] : oplog entry | Each write is also an idempotent oplog record. The secondaries pull it and apply it in batches.
+  Shard A primary -> mongos : ack after majority | With w majority the client waits until a majority has the write in its journal. It then survives a failover.
+  mongos -> Shard B [db: replica set] : query without shard key | A query without the shard key goes to every shard and the results are merged. This is scatter-gather.
+  Shard A primary -x> Secondary 1 : heartbeats stop | After 10 seconds without heartbeats a secondary starts an election in a new term.
+  * Secondary 1: new primary | The member with the newest oplog that wins a majority becomes primary. Writes that never reached a majority are rolled back.
+
+@@ dynamodb
+flow:
+  Client [client: SDK over HTTPS] -> Request router [gateway: auth and routing] : PutItem | The router checks the request and permissions. Admission control decides whether to accept it.
+  Request router -> Metadata service [svc: cached in RAM] : which partition? | The partition key is hashed. Each partition owns a range of hash values.
+  Request router -> Leader replica [db: AZ-a partition P7] : write item | The leader checks any condition and gives the write a place in the write-ahead log.
+  Leader replica -> Replica AZ-b [db: WAL and B-tree], Replica AZ-c [db: WAL and B-tree] : log record | The leader sends the log record to its two peers. Each replica is in a different Availability Zone.
+  Replica AZ-b -> Leader replica : record stored | When two of three replicas have the record, including the leader, the write is acknowledged.
+  Leader replica -> Request router : ack at 2 of 3 | Strong reads go to the leader. An eventually consistent read can go to any replica and costs half as much.
+  Leader replica ~> S3 log archive [store: backups and PITR] : archived WAL | The write-ahead logs are archived to S3. This gives backups and point-in-time recovery for the last 35 days.
+  * Replica AZ-b: becomes leader | If the leader fails, its lease runs out and a peer becomes leader. A replica first asks the others whether they can reach it.
+
+@@ milvus
+flow:
+  Client [client: SDK] -> Proxy [gateway: stateless] : insert rows | The proxy checks the request and picks a shard by hashing the primary key.
+  Proxy -> Coordinator [svc: timestamps and plans] : get timestamp | The timestamp oracle mixes wall-clock time with a counter, so every operation has a global order.
+  Proxy -> WAL [log: Woodpecker Kafka Pulsar] : append row | When the log has the row, the write is durable and acknowledged.
+  WAL -> Streaming node [worker: growing segments] : apply row | The node that owns the shard puts the row in a growing segment in memory. It is searchable at once.
+  Streaming node -> Object storage [store: S3 or MinIO] : flush binlogs | The node writes the growing data to object storage as columnar binlogs, one file per field.
+  * Streaming node: segment sealed | A segment is sealed at 1 GB or after about 10 minutes idle. A sealed segment is an immutable file.
+  Data node [worker: builds indexes] -> Object storage : index files | A data node builds the vector and scalar indexes for the sealed segment and writes them to object storage.
+  Object storage -> Query node [worker: sealed segments] : load segment and index | Query nodes load the new index. The coordinator then swaps it in for the growing data.
+  Client -> Proxy : search request | The proxy sends the search to each shard.
+  + Proxy -> Query node : search sealed segments
+
+@@ pinecone
+flow:
+  Client [client: upsert records] -> API gateway [gateway: auth and routing] : upsert(ns, records) | Every request carries an API key. The gateway routes it to the right plane and region.
+  API gateway -> Write log [log: on object storage] : append, LSN 4812 | The write is appended and given an LSN. Success returns in under 100 ms. All other work is asynchronous.
+  Write log ~> Index builder [worker: memtable] : read in batches | The builder applies writes to an in-memory memtable of up to about 10,000 records.
+  Index builder ~> Object storage [store: immutable slabs] : flush L0 slab | The memtable is flushed as an immutable L0 slab. About ten L0 slabs merge into an L1 slab of about 100,000 records.
+  Client -> Query router [gateway: limits and fan out] : query(vector, filter) | The router checks limits and finds the slabs of the namespace.
+  Query router -> Query executors [worker: slabs cached] : search slabs | Executors keep slabs in RAM or on local SSD. Each one returns a partial top k.
+  + Query router -> Index builder : exact scan memtable
+  Object storage -> Query executors : fetch on miss | A slab not used for a while is fetched from object storage first. The first query to a cold namespace is slower.
+  Query executors -> Query router : partial top k | The router merges the lists with the memtable results, removes stale versions and returns the best matches.
+  * Query router: max indexed LSN | The query reports the highest LSN it reflects. If it is at least your write's LSN, the query saw your write.
+
+@@ tidb
+flow:
+  Client [client: MySQL driver] -> TiDB server [svc: parse and plan] : UPDATE and COMMIT | TiDB servers are stateless. They turn each row into an ordered key-value pair.
+  TiDB server -> PD [svc: TSO and balance] : start timestamp | The transaction gets a start timestamp from PD and reads the snapshot at that time. Writes are buffered in the TiDB server.
+  TiDB server -> TiKV leader [db: Region A leader] : prewrite keys | Phase one writes each changed key with a lock that points to the primary key.
+  TiKV leader -> TiKV followers [db: Region A copies] : Raft log entry | The write is applied to RocksDB when a majority, 2 of 3, has stored it.
+  TiDB server -x> TiKV leader : newer version found | Prewrite fails if another transaction committed a newer version since the start timestamp.
+  TiDB server -> TiKV leader : commit primary key | With a commit timestamp from PD it replaces the primary lock with a commit record. The whole transaction is then committed.
+  TiKV leader ~> TiFlash node [db: columns as learner] : Raft log, no vote | The learner gets the same log but does not vote. The leader does not wait for it, so writes stay fast.
+  TiDB server -> TiFlash node : scan and aggregate | The optimizer picks TiFlash columns for scans and aggregations. TiKV rows suit point lookups.
+  + TiFlash node -> TiKV leader : read index
+
+@@ mapreduce
+flow:
+  Client [client: submits the job] -> ApplicationMaster [svc: one per job] : submit job and JAR | The client computes the input splits and copies the JAR and configuration to HDFS. YARN starts the ApplicationMaster.
+  ApplicationMaster -> Map task [worker: one per split] : container near block | The scheduler tries a node with a replica first, then the same rack, then any node.
+  HDFS input [store: 128 MB blocks x 3] -> Map task : read block | Most maps read their 128 MB from a local disk instead of the network.
+  Map task -> Map output [store: local disk] : sorted spill files | A 100 MB buffer is sorted by partition and key and spilled. The output stays on local disk, not in HDFS.
+  Reduce task [worker: R reducers] -> Map output : fetch partition over HTTP | Each reducer pulls its partition from every map. With M maps and R reducers this makes M x R transfers.
+  Reduce task -> HDFS output [store: part-r files x3] : part-r-00000 | reduce() runs once per key. The output goes to a temporary directory and is moved when the attempt succeeds.
+  Map task -x> ApplicationMaster : attempt failed | A failed task attempt is retried on another node, up to 4 attempts by default.
+
+@@ langchain
+flow:
+  Application [client: thread_id t-42] -> Model node [model: before and after hooks] : user message | create_agent builds a graph. Each hop between nodes is one super-step.
+  Model node -> Tool node [worker: runs in parallel] : tool_calls | The last AI message has tool calls, so the conditional edge goes to the tools.
+  Model node ~> Checkpointer [db: PostgresSaver] : ckpt 1, next = tools | After every super-step the state is saved under the thread_id, with the next nodes to run.
+  Tool node -> Model node : ToolMessages | Each result returns with the same ID as its call. The model node runs again.
+  + Tool node ~> Checkpointer : ckpt 2, next = model
+  Model node -> Application : final answer | No tool calls are left, so the graph goes to END.
+  + Model node ~> Checkpointer : ckpt 3, next = none
+  * Tool node: one call failed | The writes of nodes that succeeded are kept as pending writes. On resume they are not run again.

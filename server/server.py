@@ -40,7 +40,7 @@ CONTENT_DB = os.environ.get("DTS_CONTENT_DB") or os.path.join(ROOT, "data", "con
 USER_DB = os.environ.get("DTS_USER_DB") or os.path.join(ROOT, "data", "user.db")
 MAX_BODY = 64 * 1024
 # same order as tools/kg.py SECTIONS (reading order)
-SECTIONS = ("value", "terms", "history", "how", "diagram", "animation", "example", "case", "intuition", "mistakes", "tradeoffs", "friction",
+SECTIONS = ("value", "terms", "history", "how", "diagram", "animation", "arch", "example", "case", "intuition", "mistakes", "tradeoffs", "friction",
             "practice", "interview", "quiz")
 DESIGN_SECTIONS = ("summary", "requirements", "estimates", "api", "datamodel", "design", "diagram", "animation", "arch", "deepdive",
                    "tradeoffs", "failures", "evolution", "followups")

@@ -1,0 +1,96 @@
+# skip loss: numbers and a table of losses, no parts that send messages
+# skip genetic: one loop of steps on a population, no separate parts
+# skip workstealing: queue layout of tasks inside workers, a data structure
+# skip concgc: heap memory layout and a code path
+# skip policygrad: one training loop of formulas, no separate parts
+# skip startree: a tree of data
+# skip compaction: file and level layout
+# skip logcompaction: log offsets and a map, a data layout
+# skip virtualdom: tree comparison
+# skip hashtables: table slots and probing
+# skip greedydc: recursion tree and formula
+# skip queuesbuf: ring buffer and skip list layout
+# skip externalmem: cost model and formulas
+# skip ooo: stages inside one CPU core
+# skip isa: instruction encoding and bit fields
+# skip tensorcores: compute grid and numbers
+# skip numa: hardware layout and latency numbers
+# skip storagedev: device internals and timing
+# skip digitallogic: gates and circuits
+
+@@ abr
+flow:
+  Encoder [worker: builds the ladder] -> CDN [cdn: static files] : segments + manifest | The encoder cuts each rendition into equal segments at the same keyframes. The manifest lists renditions and the segment URL pattern.
+  Player [client: video player] -> CDN : GET manifest | The player downloads the manifest first and learns the ladder of bitrates and resolutions.
+  Player -> CDN : GET seg_1 low rendition | The player starts with a low rendition, so the picture appears fast.
+  CDN -> Player : segment bytes | The segment arrives. The player measures how long the download took.
+  Player -> ABR logic [svc: rate rule] : throughput + buffer | The rate rule gets the download speed and the buffer level in seconds of video.
+  ABR logic -> Player : rendition for seg n+1 | The rule picks the next rendition. The buffer changes by L(1 - R/C) per segment, so R must stay below C on average.
+  * Player: buffer is 0, stall | If R stays above C the buffer shrinks to zero and the video stalls. Switch down fast and up slowly.
+
+@@ eventloop
+flow:
+  Clients [client: 10000 connections] -> Kernel [svc: sockets and epoll] : data on a socket | When data arrives, the network stack puts that socket on the ready list in the kernel.
+  Kernel -> Event loop [worker: one thread] : k ready events | epoll_wait returns only the ready sockets, so the cost follows the ready sockets, not all watched ones.
+  Event loop -> Clients : read, handle, write | The handler reads, parses and writes the reply. If the send buffer is full it keeps the rest and waits for a writable event.
+  Event loop -> Worker pool [worker: disk DNS compression] : blocking or CPU-heavy work | Work that can block goes to a small pool of threads (libuv uses 4 by default), so the loop never waits.
+  Worker pool -> Event loop : result via eventfd | The result comes back through a wake-up channel that is registered in epoll like any other descriptor.
+  * Event loop: runs expired timers | After the events the loop runs timers that are due, then calls epoll_wait again with the time to the next deadline.
+
+@@ sepstorage
+flow:
+  ETL cluster [worker: stateless writer] -> Object storage [store: immutable files] : PUT new Parquet file | A writer never edits a file in place. It writes new immutable files to object storage.
+  ETL cluster -> Catalog [db: metadata and log] : commit next log entry | The commit is one atomic conditional write to the log. Many small commits are slow, so writers batch data.
+  BI cluster [worker: stateless reader] -> Catalog : open latest version | The reader opens one table version and sees a consistent snapshot, even while writers work.
+  BI cluster -> Object storage : range GET footer + chunks | The reader reads the Parquet footer, then fetches only the column chunks that can match the filter.
+  BI cluster ~> Object storage : hedged GET | A request slower than the 95th percentile gets a second copy, because object store tail latency is long.
+  * BI cluster: local SSD cache warm | Local NVMe gives about 100 microseconds, against tens of milliseconds for the first byte from S3. A restart makes the cache cold.
+
+@@ shuffle
+flow:
+  Map task [worker: on executor] -> Local disk [store: data + index file] : spill sorted run | Each record gets partition id hash(key) mod R. A full buffer is sorted by partition and spilled to disk.
+  Map task -> Local disk : merge to data + index | At the end of the task the runs merge into one data file in partition order, plus an index file of byte offsets.
+  Reduce task [worker: on executor] -> Scheduler [svc: driver] : where are my blocks? | Each reduce task asks the scheduler where the map outputs for its partition live.
+  Reduce task -> Local disk : fetch block p3 | Each reducer fetches its block from every map output. With M=10,000 maps and R=2,000 reducers that is 20,000,000 blocks.
+  Reduce task -x> Local disk : fetch failure | If a machine dies, its map outputs are lost and the reducer gets a fetch failure.
+  Scheduler -> Map task : re-run lost map tasks | The scheduler runs the lost map tasks again. This can cascade if those tasks needed earlier lost shuffles.
+
+@@ qlearning
+flow:
+  Agent [svc: epsilon-greedy] -> Game [ext: environment] : action a | The agent takes the best action by Q-value, or a random one with probability eps. Eps falls from 1.0 to 0.1.
+  Game -> Agent : reward r + next frame | The game returns the reward and the next frame. Rewards are clipped to the range -1 to 1.
+  Agent -> Replay buffer [cache: last 1M steps] : (s a r s' done) | The agent stores each transition. The buffer keeps the last million steps.
+  Replay buffer -> Q-network [model: theta] : random batch of 32 | Random batches are closer to independent, and each experience is used many times.
+  Target network [model: theta minus] -> Q-network : target r + g max Q' | The target is a constant label, so the network does not chase its own tail.
+  * Q-network: one gradient step | The loss is the squared TD error on the actions that were taken. Learning starts after 50,000 frames in the buffer.
+  Q-network -> Target network : copy theta | Every 10,000 steps the target network gets a copy of theta. Between copies it stays fixed.
+
+@@ checkpoint
+flow:
+  Coordinator [svc: JobManager] -> Source A [worker: offset 120], Source B [worker: offset 95] : trigger checkpoint n | The coordinator starts checkpoint n at a fixed interval. Each source records its input offset.
+  Source A, Source B -> Count operator [worker: count by key] : barrier Bn | Each source puts barrier Bn into its stream, in line with the data.
+  * Count operator: B aligned, A waits | Bn arrives on B first. Records after Bn on B wait, while A is still processed. This is alignment.
+  Count operator -> Durable storage [store: shared files] : snapshot of state | Bn arrives on A. The operator snapshots its state, uploads it in the background and sends Bn on.
+  Count operator -> Sink [svc: output] : barrier Bn | The barrier moves on to the sink, which acknowledges the checkpoint.
+  Coordinator -> Durable storage : write metadata file | After all tasks acknowledge, the coordinator writes the metadata. Only then is checkpoint n complete.
+  Durable storage -> Count operator : restore state of chk n | After a failure the job loads the state of checkpoint n and the sources seek to A=121 and B=96. The result equals a run without failure.
+
+@@ statefulops
+flow:
+  Device events [stream: keyed by device_id] -> Task 0 [worker: RocksDB groups 0-42], Task 1 [worker: RocksDB groups 43-84], Task 2 [worker: RocksDB groups 85-127] : hash(key) to key group | Each event goes to one task by its key group. The same key always reaches the same task, so state needs no lock.
+  * Task 0: state in RocksDB | State is stored as bytes in memory tables, flushed to immutable SST files on local disk. The state can be as large as the disk.
+  Task 0, Task 1, Task 2 ~> Durable store [store: S3 or HDFS] : barrier N: new SST files | On a barrier each task writes its snapshot in the background. An incremental checkpoint uploads only new SST files.
+  * Task 1: crashed, local disk lost | The local disk is lost with the task, so the state must come from a durable copy.
+  Durable store -> Task 1 : state of chk-N | The job downloads the state of the last completed checkpoint, and the inputs rewind to the offsets of chk-N.
+  * Task 2: rescale 3 to 4 tasks | To scale out, the engine moves whole key groups to the new task. It never rehashes single keys.
+
+@@ dma
+flow:
+  Driver [svc: CPU driver code] -> Main memory [store: ring + buffers] : post empty buffers | The driver fills descriptors in the ring with the address and size of fresh empty buffers.
+  Driver -> NIC [svc: network card] : doorbell: write tail | One write to a doorbell register tells the card about new buffers. This is the only CPU write to the device on the fast path.
+  NIC -> IOMMU [svc: address translation] : DMA read descriptor (IOVA) | When a packet arrives, the card reads the next descriptor. With an IOMMU the card uses I/O virtual addresses.
+  IOMMU -> Main memory : physical address | The IOMMU page table turns the device address into a physical address. It also stops the device from writing outside its buffers.
+  NIC -> Main memory : DMA write packet bytes | The card writes the packet into the buffer. A 1,500-byte frame becomes six to twelve PCIe write packets.
+  NIC -> Main memory : DMA write status | The card writes the status and length back into the descriptor. It must do this after the data.
+  NIC -> Driver : MSI-X interrupt | The card signals the end with an interrupt, or the driver polls the status field. Many descriptors per interrupt keep the cost low.
+  Driver -> Main memory : read status then data | The driver reads the status first, then the data, with a read barrier between them. Then it hands the buffer to the network stack.

@@ -653,6 +653,9 @@ const shots = process.argv[3] || null;
   ok(/Stanford/.test(taught) && /MIT 6\.5840/.test(taught), 'read: "Taught in" groups courses by school (' + taught.slice(0, 80) + ')');
   await page.click('#reader [data-course="MIT 6.5840"]'); await page.waitForTimeout(200);
   ok(await page.locator('#v-courses [data-program="mit-meng"][aria-pressed="true"]').count() === 1 && /Distributed Computer Systems Engineering/.test(await page.textContent('#v-courses .tsteps h2')), 'a course link opens its own school\'s program');
+  // a deep read with a flow: shows the architecture diagram instead of its ASCII diagram
+  await page.goto(base + '#read/sns'); await page.waitForSelector('#reader #rs-how .arch .ar-svg');
+  ok(await page.locator('#reader #rs-how .diagram pre').count() === 0 && await page.locator('#reader #rs-how .arch .ar-list li').count() >= 3 && /How the parts connect/.test(await page.textContent('#reader #rs-how .ar-ovh')), 'deep read: the flow replaces the ASCII diagram (SNS)');
   // architecture patterns: a read section with one tab and one animated diagram per pattern, and the catalog view
   await page.goto(base + '#pattern/kafka/2'); await page.waitForSelector('#reader #rs-apat .ap-panel:not([hidden]) svg');
   const npat = await page.evaluate(() => window.__dts.DATA.patterns.filter(x => x.concept === 'kafka').length);

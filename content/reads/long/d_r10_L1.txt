@@ -41,6 +41,13 @@ diagram:
 
   m1: send -> in flight -> ack -> deleted
   m2: send -> in flight -> timeout -> back in queue -> in flight -> ack
+flow:
+  Web app [svc: producer], Cron [worker: producer] -> Queue [queue: broker] : send message | Producers send messages and do not wait for a consumer. The queue keeps them in order.
+  Queue -> Worker A [worker: consumer] : m1 in flight | The queue hands m1 to worker A and starts a timer. The message is hidden, not deleted.
+  Worker A -> Queue : ack m1 | The worker finishes and sends an ack, so the queue deletes m1.
+  Queue -> Worker B [worker: consumer] : m2 in flight | Worker B gets m2. The queue starts a timer for it too.
+  Queue -x> Worker B : timer expires | Worker B sends no ack in time. The queue puts m2 back in the queue to try again.
+  Queue ~> Dead-letter queue [queue: DLQ] : after 5 attempts | If a message keeps failing, it moves to the dead-letter queue by default after 5 delivery attempts.
 example: An ad-tech team processes uploaded audience files. A file arrives, and a worker must parse it (about 20 seconds) and write rows to a database. They use an SQS standard queue with a visibility timeout of 30 seconds and a dead-letter queue with maxReceiveCount = 3.
 Step 1. The uploader sends 1,000 messages in a burst, one per file. The queue holds them. The upload service is not slowed down.
 Step 2. Ten workers each pull up to 10 messages. So 100 messages are in flight, and 900 wait. Each worker processes one file at a time, 20 seconds each. Each worker must handle 1,000 / 10 = 100 files, so the total time is 100 × 20 s = 2,000 s, about 33 minutes. The team can see this from the queue: 1,000 waiting messages and a drain rate of about 0.5 messages per second.
@@ -124,6 +131,13 @@ diagram:
              v                         grants       v
      table pointer: v5 -> v6                 lineage graph
   object storage:  metadata/v5.json  v6.json   data/*.parquet
+flow:
+  Engine [client: Spark Trino or Flink] -> Catalog API [gateway: one entry point] : resolve main.sales.orders | The engine asks the catalog for a table by name, and not for files.
+  Catalog API -> Policy [svc: grants and masks] : check grants | Policy checks the grants, column masks and row filters for this user.
+  Catalog API -> Table pointer [db: v5 to v6] : compare-and-swap | A commit moves the pointer from v5 to v6 only if it still points to v5. Two writers cannot both win.
+  Catalog API -> Engine : location and creds | The engine gets the table location and short-term credentials.
+  Engine -> Object storage [store: metadata and parquet] : read data files | The engine reads metadata and data files directly from object storage.
+  Catalog API ~> Lineage graph [db: audit and lineage] : audit log | Each access is written to the audit log and lineage graph in the background.
 example: Two writers update the table main.sales.orders, which is at version 5. The catalog holds the pointer "orders -> metadata v5".
 Step 1. Job A (a nightly load) and job B (a correction job) both read version 5 at 01:00. A will add 200 new Parquet files. B will rewrite 3 files that contain wrong prices.
 Step 2. Job B finishes first, at 01:04. It asks the catalog: "move orders from v5 to v6". The pointer is still v5, so the swap succeeds. Version 6 exists.
@@ -211,6 +225,12 @@ diagram:
 
   Ambient: pod A -> ztunnel(node 1) ==mTLS== ztunnel(node 2) -> pod B
            (L7 rules only if a waypoint proxy is added)
+flow:
+  Control plane [svc: istiod] -> Sidecar A [gateway: Envoy proxy], Sidecar B [gateway: Envoy proxy] : xDS config + certs | The control plane gives each proxy its routes, policy from the Kubernetes API, and a certificate with a SPIFFE id.
+  App A [svc: pod A] -> Sidecar A : plain request | App A calls service B. Rules in the pod send the call to its own sidecar. The app does not know.
+  Sidecar A -> Sidecar B : mTLS | The two sidecars authenticate each other with their certificates and encrypt the traffic.
+  Sidecar B -> App B [svc: pod B] : plain request | Sidecar B checks the policy and passes the request to app B. That is two extra proxy hops per call.
+  Sidecar A ~> Control plane : metrics and trace spans | The proxies send metrics and trace spans out, so the apps need no code for this.
 example: A shop has 200 services. The platform team wants three things: mutual TLS everywhere, a canary release of the new version of "cart", and safe retries.
 Step 1. Cost estimate for sidecars. Istio's published numbers for version 1.24 are about 0.20 vCPU and 60 MB of memory per sidecar at 1,000 requests per second. If the 200 services run 2,000 pods in total, the sidecars use up to 2,000 × 0.20 = 400 vCPU and 2,000 × 60 MB = 120 GB. That is the worst case at the test load; idle pods use less. With ambient mode, a cluster of 100 nodes needs one ztunnel per node, about 0.06 vCPU and 12 MB each at the same load: 6 vCPU and 1.2 GB for the layer-4 part. Waypoints add cost only for the namespaces that need layer-7 rules.
 Step 2. Canary. The team writes a rule: 95% of requests to "cart" go to version v1, 5% to v2. The control plane turns this into weighted clusters in every client proxy. Each proxy picks a destination per request using the weights. With 1,000 requests per second to cart, about 50 per second reach v2. The team watches the error rate and p99 latency of v2 in the mesh dashboards. After 10 minutes with no regression, they change the weights to 50/50, then 100% v2. No client code or DNS changed.
@@ -295,6 +315,12 @@ diagram:
        ^          +----------------+----------------+      +-----------+
        |                           |
        +---- 401 / 403 / 429 <-----+  (rejected before any backend work)
+flow:
+  Client [client: mobile web partner] -> API gateway [gateway: one entry point] : GET /v2/orders/* | All client types call the gateway. It ends TLS and applies limits.
+  * API gateway: JWT and scope checked | It verifies the JWT with a cached key and checks the scope orders:read.
+  API gateway -x> Client : 401 / 403 / 429 | A bad token, a missing scope or a hit rate limit is rejected here, before any backend work.
+  API gateway -> Orders v2 [svc: backend] : route /v2/orders/* | The route maps the path to the orders backend. The gateway applies a token bucket per key, rewrites headers and sets timeouts and retries.
+  API gateway -> Users [svc: backend], Search [svc: backend] : other routes | Other paths go to other backends. The gateway also writes logs, metrics and a trace id for each call.
 example: A company exposes an orders API through a gateway with three plans. The free plan allows 5 requests per second and 10,000 per day; the paid plan 100 per second and 5 million per day.
 Step 1. A client with a free key sends requests at 8 per second. The gateway uses a token bucket with capacity 10 and refill 5 tokens per second. The bucket starts full. Second 1: 10 + 5 − 8 = 7 tokens left. Second 2: 7 + 5 − 8 = 4 left. Second 3: 4 + 5 − 8 = 1 left. Second 4: only 1 + 5 = 6 tokens are available for 8 requests, so 6 pass and 2 get HTTP 429 with Retry-After: 1. From then on only about 5 requests per second pass. The initial burst was allowed, and the long-term rate is held at 5. A well-written client slows down when it sees 429.
 Step 2. The daily quota is a counter per key. 10,000 requests per day means the counter reaches 10,000 at some time and the key is blocked until midnight (or a rolling window).
@@ -383,6 +409,14 @@ diagram:
 
    health checks: GET /healthz every 5 s; 3 failures -> out,
                   2 successes -> back in
+flow:
+  Client [client: browser or app] -> L4 tier [lb: ECMP and Maglev] : TCP connection | The L4 tier works per connection. It hashes the connection and uses a table, with no HTTP parsing.
+  L4 tier -> L7 A [lb: proxy], L7 B [lb: proxy] : packets | Packets of one connection always reach the same L7 proxy.
+  L7 A -> Backend 1 [svc: server], Backend 2 [svc: server] : route and balance | The L7 tier works per request. It routes, ends TLS, retries and picks a backend.
+  L7 B -> Backend 2, Backend 3 [svc: server] : route and balance | Another proxy shares the same backends, so no single proxy is a bottleneck.
+  L7 A -> Backend 2 : GET /healthz every 5 s | Each proxy checks the health of its backends every 5 seconds.
+  L7 A -x> Backend 2 : health check fails | After 3 failures in a row the backend is taken out of the pool.
+  * Backend 2: back after 2 successes | After 2 successful checks the backend is put back in.
 example: Four examples with numbers show how the choices matter.
 Example 1, remapping with hashing. A cache tier has 10 servers and 1,000,000 keys. With key mod 10, one server fails, and the rule becomes key mod 9. A key keeps its server only if key mod 10 equals key mod 9. Over any block of 90 consecutive keys this holds for only 9 keys, so about 90% of keys move, and 900,000 lookups per million now miss the cache and hit the database. With consistent hashing, only the keys of the failed server move: about 100,000, which is 10%. The database sees one tenth of the extra load.
 Example 2, power of two choices. Place 1,000,000 balls into 1,000,000 bins, one at a time. If each ball picks one random bin, the fullest bin typically ends with about 8 to 10 balls, while the average is 1. If each ball looks at two random bins and goes to the emptier one, the fullest bin has only about 4. Think of the balls as requests and the bins as servers: sampling two servers and taking the less loaded one removes most of the worst pile-ups, with no shared state between balancers.
@@ -468,6 +502,13 @@ diagram:
    |  | disk | | disk | |   miss path: user -> PoP -> shield -> origin
    |  +------+ +------+ |              (150-250 ms, first request only)
    +--------------------+
+flow:
+  User [user: Mumbai] -> Edge PoP [cdn: Mumbai] : DNS or anycast | DNS or anycast steers the user to the nearest point of presence.
+  Edge PoP -> Edge server [cache: RAM and disk] : hash(URL) to one server | A balancer hashes the URL. All requests for one object go to the same server, so the disk is used once.
+  Edge server -> User : cache hit | If the object is fresh, the server replies at once. A hit takes about 20 ms.
+  Edge server -> Shield tier [cdn: Singapore] : cache miss | On a miss the request goes to the shield tier, one more cache closer to the origin.
+  Shield tier -> Origin [svc: Virginia] : one request | Many misses for the same object are collapsed into one request to the origin.
+  Origin -> Shield tier : object + Cache-Control | The origin sends the object and the Cache-Control header. The caches store it. This first request takes 150 to 250 ms.
 example: A shop's web site serves product images. Peak traffic is 20,000 requests per second. The average image is 200 KB.
 Step 1, bandwidth. 20,000 × 200 KB = 4 GB/s, or 32 Gbit/s. The shop's origin has a 2 Gbit/s link, so it cannot serve this alone. With a CDN at a 95% hit ratio, only 5% of requests reach the origin: 32 × 0.05 = 1.6 Gbit/s, which fits. At 99% it would be 0.32 Gbit/s. The hit ratio is the most important number: moving from 95% to 99% cuts origin load by five times.
 Step 2, latency. A user in Sydney, origin in New York, round-trip time (RTT) about 220 ms in practice. Without a CDN: TCP handshake (1 RTT), TLS 1.3 handshake (1 RTT) and the request (1 RTT) means about 3 × 220 = 660 ms before the first byte arrives. With a CDN edge in Sydney at an RTT of 15 ms: 3 × 15 = 45 ms on a hit. Even on a miss, the edge to origin link uses a warm, reused connection, so the miss costs about 1 × 220 ms plus origin time, and not 3 RTT.
@@ -562,6 +603,14 @@ diagram:
   | 4 hand ready tasks over  -----+--> | worker / k8s pod / Spark |
   | 5 retry or alert on failure   |    +--------------------------+
   +-------------------------------+
+flow:
+  Scheduler [svc: scheduler loop] -> State store [db: run task state tries] : find runs due | The scheduler finds runs that are due by schedule or asset update. It reads their state.
+  Scheduler -> Executor [worker: pod or Spark] : run extract | A task is ready when all upstream tasks are ok. The scheduler hands it to an executor, within pool limits.
+  Executor -> Scheduler : extract ok | The executor reports success. The scheduler stores the state, and then transform becomes ready.
+  Scheduler -> Executor : run transform | The next ready task is handed over in the same way.
+  Executor -x> Scheduler : transform failed | The task has a retry policy. The scheduler retries it before it gives up.
+  Scheduler ~> Alerting [ext: alert channel] : retries used up | When all retries fail, the scheduler sends an alert.
+  * State store: run 10-25 FAIL x3 | Load and report do not start, because their upstream task did not finish ok. Other dates run on.
 example: A team runs a daily pipeline for ad-impression reports. Tasks: extract (reads yesterday's files, 10 min), clean (Spark, 25 min), aggregate (Spark SQL, 15 min), publish (refresh dashboard table, 2 min). Schedule: daily at 02:00. The report must be ready by 06:00.
 Step 1, the critical path. The tasks are in a chain, so the run takes 10 + 25 + 15 + 2 = 52 minutes. Started at 02:00, it ends at about 02:52, leaving a 3 h 08 min margin to the 06:00 deadline.
 Step 2, a transient failure. At 02:35, the clean task fails because a cluster node was lost. The retry policy waits 5 minutes and tries again. Because clean is idempotent (it overwrites the partition date=2026-10-25 using an INSERT OVERWRITE for that date), the second attempt starts fresh and ends correctly at 03:05. The rest of the chain runs and ends at about 03:22. Nobody was woken up.
@@ -659,6 +708,13 @@ diagram:
                               v
      network -> subnets -> cluster -> node pool -> db
      (independent branches run in parallel; destroy runs in reverse)
+flow:
+  Pipeline [worker: plan and apply] -> Git repo [store: network.tf cluster.tf] : 1 parse code | The tool reads the configuration files and builds a graph. Each resource is a node, and each reference is an edge.
+  Pipeline -> State file [store: remote with lock] : 2 load state | The state maps names in code to real IDs in the cloud. A remote backend with a lock stops two applies at once.
+  Pipeline -> Cloud API [ext: provider calls] : 2 refresh | The tool reads the live values of each resource. This is how it finds drift, such as a firewall rule added by hand.
+  * Pipeline: plan: + ~ -/+ - | It compares desired and live values for each resource. Each one is create, update, replace or destroy. A person can review this plan.
+  Pipeline -> Cloud API : 4 apply in graph order | The tool walks the graph, runs independent branches in parallel, and waits for each resource to be ready.
+  Pipeline -> State file : record new attributes | After each resource the new attributes are saved. If a step fails halfway, the next run plans only the rest.
 example: A team manages a small data environment in code: 1 network, 3 subnets, 1 storage bucket, 1 cluster with 3 nodes, and 1 database. That is 7 resources.
 Step 1, first apply. The state is empty, so the plan says 7 to create. The graph shows the order: network first (about 10 seconds), then 3 subnets and the bucket in parallel (about 10 seconds), then the cluster (about 12 minutes) and the database (about 8 minutes) in parallel. The cluster and database wait only for the subnets, not for each other. Total time is about 12 minutes, not the 20 minutes of a sequential run.
 Step 2, a safe change. Someone changes the cluster node count from 3 to 5 in the code and opens a pull request. The CI plan shows "1 to update in place: node_count 3 -> 5", and "6 unchanged". The reviewer sees one line and approves. Apply takes about 4 minutes.
@@ -754,6 +810,14 @@ diagram:
         +-----+-----+     +-----+-----+      +-----+-----+
               \                |                 /
                +---- dashboards, alerts (SLO burn) ----+
+flow:
+  Frontend [svc: span A] -> Cart [svc: span B] : traceparent header | Service A adds the trace ID and its span ID as a header. Service B uses them as the parent of its spans.
+  Cart -> Database [db: span C] : traceparent header | The context must pass from the incoming request to every outgoing call. If not, the trace breaks into pieces.
+  Frontend, Cart, Database -> Collector [worker: agent or gateway] : metrics logs spans (OTLP) | Each service sends all three signals to a collector. It batches, adds attributes, removes sensitive fields and samples traces.
+  Collector -> Metrics TSDB [db: Prometheus] : metrics | Metrics go to a time-series database. Delta-of-delta and XOR encoding cut 16 bytes per sample to 1 to 2 bytes.
+  Collector -> Log store [search: search or columnar] : logs | Logs go to a search engine or cheaper columnar storage that indexes fewer fields.
+  Collector -> Trace store [store: keyed by trace ID] : tail-sampled traces | Tail sampling waits for the whole trace. It keeps all traces with errors or high latency plus a small random share.
+  Engineer [user: on call] -> Metrics TSDB : alert on SLO burn | The engineer starts from an alert, finds the failing service on a dashboard, then follows an exemplar to a trace and its logs.
 example: A shop promises 99.9% of checkout requests succeed within 30 days. It handles 1,000 requests per second.
 Step 1, the error budget. In 30 days there are 1,000 × 86,400 × 30 = 2.592 billion requests. A 99.9% objective allows 0.1% bad requests: 2.592 million. In time, 0.1% of 30 days is 43.2 minutes of total outage.
 Step 2, burn-rate alerts. Alerting on every error is noisy. Instead the team computes the burn rate: the observed error rate divided by the allowed rate (0.1%). If the error rate is 1.44%, the burn rate is 14.4. At that speed the whole 30-day budget would be used in 30 / 14.4 ≈ 2.08 days, and 2% of the budget is spent in one hour. A common rule (from the Google SRE workbook) pages when the burn rate is above 14.4 over 1 hour and also over the last 5 minutes (so that the alert stops soon after recovery). A slower burn, such as 6 times over 6 hours, can still page, while a burn of 1 time over 3 days creates a ticket instead.
@@ -850,6 +914,14 @@ diagram:
       |                                data   | wrapped by KMS  |
       |                                       +-----------------+
       +----- 5 audit logs from every step ---> SIEM / detection
+flow:
+  User [user: person and device] -> Access proxy [gateway: no trust in network] : 1 SSO + MFA passkey | The user signs in with a passkey and the device state is checked. An attacker without identity is blocked here.
+  Access proxy -> Policy engine [svc: RBAC ABAC OPA] : 2 token (15 min) | A short-lived token states who the caller is. The policy engine decides, and the default is deny.
+  Policy engine -> Service A [svc: SPIFFE ID] : allow | Only a request that the policy allows reaches the services.
+  Service A -> Service B [svc: SPIFFE ID] : 3 mTLS | Both sides show certificates, so each knows who the other is. The certificates rotate in hours.
+  Service B -> Data store [db: envelope-encrypted] : 4 data | Each object has its own data key. A master key in the KMS wraps the data key, so a stolen disk is useless.
+  Service B ~> SIEM [svc: detection] : 5 audit logs | Logs from every step go to one place. Detection looks for what does not belong, such as a login from a new country.
+  * Data store: stolen disk is unreadable | Without the master key from the KMS, the stolen data cannot be read.
 example: A company runs an internal reporting service that reads customer records. Walk through the design and what each control stops.
 Step 1, sign-in. An analyst signs in with single sign-on and a passkey. The access proxy checks that the laptop is managed and its disk is encrypted. A phishing e-mail that steals her password gets the attacker nothing, because the passkey is bound to the real site's domain and the device.
 Step 2, token. The identity provider issues a token that expires in 15 minutes, for audience "reporting", with scope "reports:read". If the token leaks, an attacker has at most 15 minutes and only this service. If the company had used a static API key with no expiry, a copy found in a public code repository could be used for years; automated scanners find leaked keys in minutes.
@@ -946,6 +1018,14 @@ diagram:
                                                          (idempotent)
 
   Each box: own repo, own pipeline, own on-call. No shared tables.
+flow:
+  Client [client: web or mobile] -> API gateway [gateway: outside traffic] : POST /orders | The gateway handles all outside traffic and sends the call to the owning service.
+  API gateway -> Orders [svc: team A] : route | Each service has its own repo, pipeline and on-call. No tables are shared.
+  Orders -> Payments [svc: team B] : gRPC charge + key | A timeout limits the wait. The key makes a retry safe, because the server returns the stored result.
+  Orders -x> Payments : timeout | The call times out, so the client retries with backoff and jitter. A circuit breaker opens when many calls fail.
+  Orders -> Orders DB [db: owned by orders] : 1 local transaction | The order and an outbox row are written in the same local transaction. There is no dual write.
+  Orders DB -> Event broker [topic: events] : outbox row via relay | A relay (a poller or change data capture) reads the outbox table and publishes to the broker, at least once. Duplicates are possible.
+  Event broker -> Inventory [svc: team C; idempotent] : OrderPlaced | Consumers handle duplicates safely. Inventory reserves stock and keeps its own data.
 example: An online shop splits "place order" into orders, payments and inventory services. Follow one order through the failure cases.
 Step 1, the happy path. The customer clicks Pay. The orders service writes the order (state PENDING) and an outbox row "OrderCreated" in one local database transaction, then returns. The relay publishes the event within about 100 ms. Inventory consumes it and reserves 2 units (local transaction), publishes "StockReserved". Payments consumes that, charges the card and publishes "PaymentTaken". Orders consumes it and sets the state to CONFIRMED. The whole saga takes roughly 300 to 500 ms.
 Step 2, a timeout and a retry. Orders calls payments directly in a simpler design: POST /charge with Idempotency-Key = order-8841. The call times out after 2 seconds. Orders retries after 200 ms plus random jitter, then 400 ms. It does not know whether the first call worked. Payments stores the key with its result, so the second request returns "already charged, payment id 77" and the card is charged once. Without the key, the customer would be charged twice.

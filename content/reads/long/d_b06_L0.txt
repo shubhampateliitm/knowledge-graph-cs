@@ -173,6 +173,17 @@ diagram:
   | object storage (S3 / MinIO)                | -----> +------------+
   +--------------------------------------------+
        ^ build index, compact        data node
+flow:
+  Client [client: SDK] -> Proxy [gateway: stateless] : insert rows | The proxy checks the request and picks a shard by hashing the primary key.
+  Proxy -> Coordinator [svc: timestamps and plans] : get timestamp | The timestamp oracle mixes wall-clock time with a counter, so every operation has a global order.
+  Proxy -> WAL [log: Woodpecker Kafka Pulsar] : append row | When the log has the row, the write is durable and acknowledged.
+  WAL -> Streaming node [worker: growing segments] : apply row | The node that owns the shard puts the row in a growing segment in memory. It is searchable at once.
+  Streaming node -> Object storage [store: S3 or MinIO] : flush binlogs | The node writes the growing data to object storage as columnar binlogs, one file per field.
+  * Streaming node: segment sealed | A segment is sealed at 1 GB or after about 10 minutes idle. A sealed segment is an immutable file.
+  Data node [worker: builds indexes] -> Object storage : index files | A data node builds the vector and scalar indexes for the sealed segment and writes them to object storage.
+  Object storage -> Query node [worker: sealed segments] : load segment and index | Query nodes load the new index. The coordinator then swaps it in for the growing data.
+  Client -> Proxy : search request | The proxy sends the search to each shard.
+  + Proxy -> Query node : search sealed segments
 example: An e-commerce company retrieves candidates for its recommender. It has 100 million items, each with a 768-dimension float32 embedding, and the ranking model wants the top 1,000 candidates per request at 2,000 requests per second.
 Size the data. One vector is 768 × 4 = 3,072 bytes, so the raw vectors take 100,000,000 × 3,072 B ≈ 307 GB. With HNSW (M = 16, so up to 32 neighbours of 4 bytes each on the bottom layer), add about 13 GB of graph: roughly 320 GB of RAM per replica. With IVF_SQ8 (one byte per dimension) the index needs 768 B per vector, about 77 GB. With IVF_RABITQ (one bit per dimension, 96 B) it needs about 10 GB, and a refine step re-ranks the best candidates with higher-precision vectors. The team picks IVF_SQ8 with two replicas: about 154 GB of query-node memory instead of 640 GB.
 Count the segments. At 1 GB per segment and about 3 KB per row (plus a little for scalar fields), one segment holds roughly 300,000 items, so the collection has about 330 sealed segments. A search runs on every segment and each returns its own top 1,000, so the proxy merges up to 330 × 1,000 = 330,000 candidates into the final 1,000. This merge is cheap (a heap of size 1,000), but the per-segment search is not: if one segment search costs about 0.3 ms of CPU, one request costs 330 × 0.3 ≈ 100 ms of CPU. At 2,000 requests per second that is 200 CPU-seconds per second, so about 200 cores, or 7 machines with 32 cores, before replicas for failure.
@@ -249,6 +260,17 @@ diagram:
   | object storage, one set of immutable slabs per namespace |
   | L0 <=10K (sketch) -> L1 ~100K (PQ) -> L2 ~1M (IVF+PQ)    |
   +----------------------------------------------------------+
+flow:
+  Client [client: upsert records] -> API gateway [gateway: auth and routing] : upsert(ns, records) | Every request carries an API key. The gateway routes it to the right plane and region.
+  API gateway -> Write log [log: on object storage] : append, LSN 4812 | The write is appended and given an LSN. Success returns in under 100 ms. All other work is asynchronous.
+  Write log ~> Index builder [worker: memtable] : read in batches | The builder applies writes to an in-memory memtable of up to about 10,000 records.
+  Index builder ~> Object storage [store: immutable slabs] : flush L0 slab | The memtable is flushed as an immutable L0 slab. About ten L0 slabs merge into an L1 slab of about 100,000 records.
+  Client -> Query router [gateway: limits and fan out] : query(vector, filter) | The router checks limits and finds the slabs of the namespace.
+  Query router -> Query executors [worker: slabs cached] : search slabs | Executors keep slabs in RAM or on local SSD. Each one returns a partial top k.
+  + Query router -> Index builder : exact scan memtable
+  Object storage -> Query executors : fetch on miss | A slab not used for a while is fetched from object storage first. The first query to a cold namespace is slower.
+  Query executors -> Query router : partial top k | The router merges the lists with the memtable results, removes stale versions and returns the best matches.
+  * Query router: max indexed LSN | The query reports the highest LSN it reflects. If it is at least your write's LSN, the query saw your write.
 example: A B2B SaaS company builds RAG search over its customers' documents: 10 million chunks, 1,536-dimension embeddings, about 500 bytes of metadata and a 36-byte ID per record. Prices below are the Standard plan list prices in October 2026 (storage $0.33 per GB-month, about $16 per million read units, about $4 per million write units); check them before you plan.
 Storage. One record is 1,536 × 4 = 6,144 bytes of vector plus about 536 bytes of ID and metadata, so about 6.7 KB. Ten million records are about 67 GB, which costs 67 × $0.33 ≈ $22 per month. Storage is cheap.
 Initial load. Batches of 100 records are about 670 KB each, so about 670 WUs per batch (well above the 5 WU minimum per request). Ten million records are about 67 million WUs, about $270, once.
@@ -322,6 +344,16 @@ diagram:
   | commit = 2 of 3 replicas  |    | async, no vote          |
   | RocksDB on each node      |    | DeltaTree: delta+stable |
   +---------------------------+    +-------------------------+
+flow:
+  Client [client: MySQL driver] -> TiDB server [svc: parse and plan] : UPDATE and COMMIT | TiDB servers are stateless. They turn each row into an ordered key-value pair.
+  TiDB server -> PD [svc: TSO and balance] : start timestamp | The transaction gets a start timestamp from PD and reads the snapshot at that time. Writes are buffered in the TiDB server.
+  TiDB server -> TiKV leader [db: Region A leader] : prewrite keys | Phase one writes each changed key with a lock that points to the primary key.
+  TiKV leader -> TiKV followers [db: Region A copies] : Raft log entry | The write is applied to RocksDB when a majority, 2 of 3, has stored it.
+  TiDB server -x> TiKV leader : newer version found | Prewrite fails if another transaction committed a newer version since the start timestamp.
+  TiDB server -> TiKV leader : commit primary key | With a commit timestamp from PD it replaces the primary lock with a commit record. The whole transaction is then committed.
+  TiKV leader ~> TiFlash node [db: columns as learner] : Raft log, no vote | The learner gets the same log but does not vote. The leader does not wait for it, so writes stay fast.
+  TiDB server -> TiFlash node : scan and aggregate | The optimizer picks TiFlash columns for scans and aggregations. TiKV rows suit point lookups.
+  + TiFlash node -> TiKV leader : read index
 example: An online marketplace keeps 1 billion order rows of about 200 bytes each in TiDB: about 200 GB per copy, 600 GB with three TiKV replicas, before RocksDB compression. With 256 MiB Regions, the table has about 200 GB / 0.25 GB = 800 Regions, so 2,400 Region replicas spread over, say, 6 TiKV nodes: about 400 per node, each with its own small Raft group.
 A transaction: "insert an order and decrement stock". Assume TiDB, PD and TiKV are in one data centre with 0.5 ms round trips, and that one Raft write (leader plus one follower writing to disk) takes about 1.5 ms. Classic two-phase commit costs: get start timestamp (0.5 ms), prewrite both keys in parallel (one Raft write, about 1.5 ms), get commit timestamp (0.5 ms), commit the primary (another Raft write, about 1.5 ms). That is about 4 ms, against roughly 1 ms for a single MySQL server. Async commit drops the second Raft write from the client's wait: about 2.5 ms. If both keys were in one Region, one-phase commit would need just one Raft write. Now spread the three replicas over three cloud regions 30 ms apart: every Raft write needs at least one 30 ms round trip, so commits take 30–70 ms. Distributed consensus pays network distance on every commit.
 An analytical query: total sales per country for the last 90 days, which touch about 300 million rows. On TiKV, each row is read whole, about 200 bytes, so the scan reads about 60 GB and decodes MVCC versions. At about 0.5 GB/s per node across 6 nodes, that is about 20 seconds, and it competes with the order traffic on the same disks and CPUs. On TiFlash, the query reads only three columns: country (about 2 bytes), amount (8 bytes) and created_at (8 bytes), so 18 bytes per row, about 5.4 GB, and columnar compression of 3–5× brings that to roughly 1–2 GB. Two TiFlash nodes scanning at about 2 GB/s each finish in under a second, on separate machines.
@@ -395,6 +427,14 @@ diagram:
                                  | direct I/O (no page cache)
                                  v
                    NVMe SSD: commit log + SSTables
+flow:
+  Client [client: shard-aware driver] -> Shard 2 [worker: reactor + memtable] : write, token on shard 2 | The driver hashes the key and sends the request directly to the core that owns the partition.
+  Shard 2 -> NVMe SSD [store: commit log + SSTables] : append to commit log | The shard appends the write to its commit log for durability, with direct I/O and no page cache.
+  * Shard 2: memtable updated | The write is applied to the shard's memtable in memory.
+  Shard 2 -> Client : ack | The write is acknowledged. No mutex and no context switch was needed.
+  Client -> Shard 0 [worker: wrong shard] : request to wrong shard | If a request reaches the wrong shard, it still works.
+  Shard 0 -> Shard 2 : forward by lock-free queue | The receiving shard forwards the request with a message. This costs a little extra CPU but stays correct.
+  Shard 2 -> NVMe SSD : read SSTables, direct I/O | A cache miss reads SSTables. Bloom filters and partition indexes skip files.
 example: A messaging service stores messages in a table partitioned by (channel_id, bucket), where bucket is a 10-day time window, and clustered by message_id. It runs ScyllaDB on nodes with 32 vCPUs, 256 GB of RAM and 7.5 TB of NVMe SSD, with replication factor 3.
 Per node: suppose 2 cores are left for network interrupts, so 30 shards. Each shard owns about 256 GB × 0.9 / 30 ≈ 7.7 GB of memory for memtables and cache, and, if the node holds 4.5 TB, about 4.5 TB / 30 = 150 GB of data.
 Throughput budget: suppose a cached single-row read costs about 20 µs of CPU on its shard. One shard can then serve about 1 s / 20 µs = 50,000 reads per second, and 30 shards about 1.5 million per node. Reads that miss the cache also need one or two NVMe reads of about 100 µs each, but the shard does other work while it waits, so they cost latency more than CPU.
@@ -466,6 +506,15 @@ diagram:
 
   control: coordinators (Paxos) -> cluster controller -> recruits roles
   failure of any transaction role -> new generation in about 3-5 s
+flow:
+  Client [client: app] -> Proxy [gateway: read version and commit] : getReadVersion | The client asks a proxy for a read version, so its reads see everything committed before it started.
+  Proxy -> Sequencer [svc: version counter] : latest committed version | The proxy batches requests from many clients and asks the sequencer for the latest committed version.
+  Client -> Storage servers [db: B-tree + 5 s of versions] : read at version | The client reads directly from storage servers at that version. Writes are only buffered in the client.
+  Client -> Proxy : writes + conflict ranges | At commit, the client sends its writes and the key ranges it read and wrote to a commit proxy.
+  Proxy -> Conflict checker [svc: resolver role] : conflict ranges | A resolver knows which key ranges recent commits wrote. If a key this transaction read changed, it is aborted and retried.
+  Proxy -> Log servers [log: replicated fsync] : push mutations | Every log replica must make the mutations durable on disk before the proxy reports success.
+  Log servers ~> Storage servers : pull and apply | Storage servers pull mutations from the log servers in the background and apply them.
+  * Sequencer: new generation | If a transaction role fails, a new transaction system is recruited. Median recovery was about 3 seconds.
 example: An online shop keeps stock counts in FoundationDB. Key ("stock", item 42) holds 10. Two clients, A and B, each try to reserve one unit. Assume, as in the paper's production cluster, that a read takes about 1 ms and a commit about 22 ms on average.
 Step 1. A and B both get read version 7,000,000. Both read stock = 10 and buffer the write stock = 9. Each records a read conflict range covering ("stock", 42).
 Step 2. A commits first and gets commit version 7,020,000. The resolver sees that nothing has written ("stock", 42) between 7,000,000 and 7,020,000, so A succeeds and the log servers store stock = 9 at version 7,020,000.
@@ -536,6 +585,16 @@ diagram:
 
   consistent hash ring:  0 --A--B--C--A--C--B--A--B--C-- 2^32 (wraps)
   key -> next server point clockwise; remove C -> only C's keys move
+flow:
+  Web server [client: client library] -> Memcached A [cache: hash table + slabs], Memcached B [cache: independent], Memcached C [cache: independent] : multi-get in parallel | The client library hashes each key to pick a server. The servers do not talk to each other.
+  Memcached A -x> Web server : miss | A miss means the key is not in memory. The page is only as fast as its slowest server.
+  Web server -> Database [db: source of truth] : read the row | On a miss, the application reads the database.
+  Web server -> Memcached A : set key with TTL | The application then stores the value in the cache with a TTL for the next reader.
+  Web server -> Database : update the row | On a write, the application updates the database first.
+  Web server -> Memcached A : delete key | Then it deletes the key. It does not set it, because two writers could leave an old value in the cache.
+  Database ~> Invalidator [worker: commit-log daemon] : committed changes | A daemon reads the commit log, so every write path invalidates the cache, even one the application forgot.
+  Invalidator ~> Memcached A, Memcached B, Memcached C : delete key | The daemon sends deletes to every cache cluster.
+  * Memcached C: removed from ring | With consistent hashing, removing one server moves only that server's keys.
 example: A social app serves 1,000,000 profile reads per second. Each profile is a 1,024-byte value with a 30-byte key. The database can safely serve 50,000 reads per second.
 Hit rate needed. Database load = miss rate × 1,000,000. At a 95% hit rate the database sees 50,000 reads per second, exactly its limit, with no headroom. At 99% it sees 10,000. So the target is about 99%.
 Memory. There are 200 million active profiles, and the app needs most of them cached to reach 99%. One item is about 50 + 30 + 1,024 ≈ 1,104 bytes, and it lands in the next slab class up, roughly 1,184 bytes, so each item costs about 1.2 KB. That gives 200,000,000 × 1.2 KB ≈ 240 GB. With 20 servers of 16 GB of cache each (320 GB), there is room for growth and for fragmentation. Each server handles 1,000,000 / 20 = 50,000 requests per second, well below what one server can do.

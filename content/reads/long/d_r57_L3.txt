@@ -38,6 +38,13 @@ diagram:
   signal
   proc X --kill(B, SIGTERM)--> kernel marks "pending" on B
   B returns to user mode --> handler runs --> sigreturn --> B continues
+flow:
+  Proc A [svc: writer] -> Pipe buffer [queue: kernel ring 64 KiB] : write() copy 1 | A pipe is a ring buffer in the kernel. The writer copies bytes into it and blocks when it is full.
+  Pipe buffer -> Proc B [svc: reader] : read() copy 2 | The reader copies bytes out and blocks when the pipe is empty. Each byte is copied twice.
+  Proc A ~> Shared frames [store: same RAM frames] : store | With shared memory two page tables point to the same physical frames, so nothing is copied.
+  Shared frames ~> Proc B : load | Shared memory is fast, but A and B must synchronise themselves.
+  Proc X [svc: sender] -> Kernel [svc: marks pending] : kill(B SIGTERM) | For a signal, the kernel only marks the signal as pending on B.
+  Kernel -> Proc B : handler runs | When B returns to user mode its handler runs, then sigreturn lets B continue.
 example: Take the shell command `ls | wc -l`. The shell does the following. It calls `pipe(fds)` and gets, say, `fds[0] = 3` (read end) and `fds[1] = 4` (write end). It calls `fork()` twice. In the first child (which will become `ls`) it calls `dup2(4, 1)`, which makes file descriptor 1 (standard output) refer to the pipe's write end, then closes 3 and 4 and calls `exec("ls")`. In the second child (`wc`) it calls `dup2(3, 0)` so standard input is the pipe's read end, closes 3 and 4, and runs `exec("wc", "-l")`. The parent closes both ends. This last step matters. If the write end stays open anywhere (even in the parent), `wc` never sees end of file, because the kernel only reports EOF when no writer remains, and the pipeline hangs.
 Now `ls` prints 200 file names of about 20 bytes each, 4,000 bytes in total. That fits inside the 64 KiB buffer, so `ls` may finish before `wc` has read anything. If `ls` produced 10 MB instead, it would fill the buffer after 64 KiB and block; each time `wc` reads, space frees up and `ls` continues. Neither program knows about the other: they only use `read` and `write` on descriptors 0 and 1.
 Next a cost comparison. Process A must give process B a 1 GB array. Through a pipe the bytes are copied twice (A to kernel, kernel to B). At roughly 5 to 10 GB/s per core that is about 2 GB of copying, 0.2 to 0.4 seconds, plus about 16,000 system calls each way (one per 64 KiB chunk). With shared memory, A writes the data once into the mapped region and B reads it in place, so both copies and all those calls disappear. For 100-byte messages the picture flips: a pipe costs one system call per side, a few microseconds round trip, while a shared ring buffer needs careful design and a way to wake a sleeping reader.
@@ -605,6 +612,12 @@ diagram:
    x = generate(strategy)              [41, -7, 0, 99, 3]  fails
    run P(x)                            [41, -7]            still fails
    fail? shrink x, report smallest     [0, -1]             still fails
+flow:
+  Corpus [queue: inputs] -> Fuzzer [worker: mutate] : pick input I | The fuzzer picks an input from the queue and mutates it: flips bits, adds small numbers, splices two inputs.
+  Fuzzer -> Target [svc: program with edge counts] : run input I' | The compiler put a small counter at every branch, so each run records which edges it took.
+  Target -> Coverage bitmap [store: 64 KiB in AFL] : edges taken | Each run updates a shared bitmap that records which edges were taken and roughly how many times.
+  Coverage bitmap -> Corpus : new edge: keep I' | If the run took an edge never seen before, I' is saved in the queue. If not, it is thrown away.
+  Target -x> Fuzzer : crash or sanitizer report | A crash, failed assertion or sanitizer report is saved as a file, so you can replay the failing input exactly.
 example: The first example is coverage guidance on a tiny program.
 ```c
 int parse(const unsigned char *d, int n) {

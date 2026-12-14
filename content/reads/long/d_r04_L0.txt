@@ -39,6 +39,13 @@ diagram:
                         +------------+            +-------------+
   Alerting: scheduler -> same plug-ins -> state (Normal/Pending/Firing)
             -> Alertmanager -> notification policy -> Slack / PagerDuty
+flow:
+  Browser [client: React UI] -> Grafana server [svc: Go back end] : load dashboard JSON | The browser asks for a dashboard. The server checks auth, folders and teams first.
+  Grafana server -> Settings DB [db: SQLite or Postgres] : read dashboard | Grafana keeps only its own settings in a small SQL database. It does not store the telemetry.
+  Browser -> Grafana server : panel query | Each panel sends its query to the server, which proxies it through a data source plug-in.
+  Grafana server -> Prometheus [db: metrics], Loki [store: logs], Tempo [store: traces] : PromQL LogQL TraceQL | Each plug-in speaks the language of its back end. The server turns the answers into data frames.
+  Grafana server -> Alertmanager [svc: notification policy] : firing alert | The alert scheduler uses the same plug-ins. A rule moves from Normal to Pending to Firing, then goes to Alertmanager.
+  Alertmanager -> Slack or PagerDuty [ext: notification] : notify | The notification policy chooses who is told and where.
 example: A team runs an API on Kubernetes and scrapes it with Prometheus every 15 seconds. They build one panel: "5xx error ratio per route". The query is sum by (route) (rate(http_requests_total{status=~"5.."}[$__rate_interval])) / sum by (route) (rate(http_requests_total[$__rate_interval])).
 The user opens the dashboard with the time range "last 6 hours" on a panel 1,200 pixels wide. Grafana computes $__interval = 21,600 s / 1,200 = 18 s. The rate window is max(18 + 15, 4 × 15) = max(33, 60) = 60 s. Grafana sends a range query to Prometheus with a step of 18 s. Prometheus returns up to 1,200 points for each route. If there are 40 routes, that is 40 series × 1,200 points = 48,000 points, which is only a few hundred kilobytes of JSON. The same panel over 30 days would use a step of about 36 minutes (2,592,000 s / 1,200 = 2,160 s), so the cost on the back end stays about the same even though the range is 120 times longer. But note what the user sees: a spike lasting 2 minutes can disappear in a 36-minute average. Zoom changes the step and brings it back.
 Now add an alert. The rule runs the same query every 1 minute, with the condition "ratio > 0.02" and a pending period of 5 minutes. At 10:00 the ratio for route /checkout becomes 4%. The state of the /checkout series moves from Normal to Pending. It stays Pending for the next 5 evaluations. If at 10:05 the ratio is still above 2%, the state becomes Firing and Grafana sends one alert with the labels route=/checkout, service=api and severity=page. The notification policy matches severity=page and routes it to the on-call contact point, grouped by service, so five routes failing at once make one page, not five. If the ratio drops to 1% at 10:20, the alert resolves and a "resolved" message is sent.
@@ -120,6 +127,15 @@ diagram:
                              +----------+    | unseal key >     |
                                              | root key > data  |
                                              +------------------+
+flow:
+  Pod service [client: service account] -> Vault [svc: auth policy engines] : login with k8s auth | The pod proves its identity with its Kubernetes service account token.
+  Vault -> Pod service : token with TTL 1h | Vault returns a token with policies and a TTL. The service uses the token for the next calls.
+  Pod service -> Vault : read database creds | Vault checks the policy for this path and capability, then asks the database secrets engine.
+  Vault -> Postgres [db: app database] : CREATE ROLE | The database engine creates a new role for this request. The service never sees a shared password.
+  Vault -> Pod service : creds + lease | The reply holds the secret and a lease with a TTL and a max TTL.
+  Pod service -> Postgres : connect | The service connects with the short-lived role.
+  Vault ~> Audit log [log: every request] : audit entry | Audit devices log every request.
+  Vault -> Raft storage [store: ciphertext only] : encrypted write | Everything goes through the barrier. Storage holds only ciphertext, so a stolen backup gives an attacker nothing useful.
 example: A payments service runs 30 pods and needs to connect to a Postgres database. In the old setup, all 30 pods share one password in a Kubernetes Secret. In March the password appears in a log file. Rotating it means changing the database, updating the Secret, and restarting 30 pods in the right order. Meanwhile, the leaked value works for everyone who saw the log.
 With Vault, the database engine is configured with an admin connection and a role "payments" that defines a creation statement and TTL of 1 hour with a max of 24 hours. Each pod logs in with its Kubernetes service account, receives a token, and reads database/creds/payments. It gets a user such as v-k8s-payments-x7Qm2 with its own random password. Vault creates it in 10 to 50 ms. A sidecar (Vault Agent) renews the lease every 30 minutes or fetches a new credential when the maximum TTL is near. In one day, 30 pods that each rotate every hour create 30 × 24 = 720 database users, which is a small, easy load for Postgres.
 Now the log leak happens again. The leaked username belongs to a single pod, and it expires within an hour on its own. If the team wants to act at once, one command revokes it: vault lease revoke -prefix database/creds/payments removes all 30 users, and the pods fetch new credentials on their next renewal. The audit log shows exactly which pod asked for which credential and when, so the investigation can start from a known identity.
@@ -198,6 +214,13 @@ diagram:
               | api-1  UP | | api-2  UP | | api-3 DOWN|
               +-----------+ +-----------+ +-----------+
                   ^  health checks every 2s: fall 3 / rise 2
+flow:
+  Clients [client: cli A B C] -> HAProxy [lb: frontend :443] : HTTPS request | One event loop per thread handles the connection. TLS ends here, then an ACL on path /api picks backend api.
+  HAProxy -x> Clients : 429 rate over 20 | A stick table counts requests per IP over 10 s. When the rate is above 20, HAProxy denies the request.
+  HAProxy -> api-1 [svc: UP], api-2 [svc: UP] : leastconn | The backend sends the request to the server with the fewest connections, up to maxconn 100 per server. Extra requests wait in a queue.
+  HAProxy ~> api-1, api-2, api-3 [svc: health checked] : health check every 2 s | HAProxy checks every server in the background. The server is marked DOWN after 3 failures and UP after 2 successes.
+  HAProxy -x> api-3 : check failed | The third server fails its checks, so HAProxy stops sending it traffic.
+  * api-3: DOWN | The server is out of the pool until it passes 2 checks. The other servers take its load.
 example: A shop runs three API servers behind HAProxy. The backend says "balance leastconn", with "server api1 10.0.0.1:8080 check maxconn 100 inter 2s fall 3 rise 2", and similar lines for api2 and api3. The frontend uses a stick table that tracks http_req_rate(10s) per source IP and denies with 429 when it exceeds 20.
 First, health checking. If api3 stops answering, HAProxy needs 3 failed probes at 2-second intervals, so it marks api3 down after about 6 seconds (up to 8 seconds counting the time to the next probe). During those seconds, up to 1 in 3 new requests may fail, unless "retries" and "option redispatch" send a failed attempt to another server, which they can. When api3 returns, it needs 2 good probes (about 4 seconds) before it is used again.
 Second, capacity. Suppose traffic is 1,000 requests per second and each request takes 50 ms on a server. By Little's law, the number of requests in progress is arrival rate × time in system = 1,000 × 0.05 = 50, or about 17 per server. This is far below maxconn 100, so nothing waits. Now the database slows down and each request takes 500 ms. In-progress requests would be 1,000 × 0.5 = 500, but the three servers accept only 3 × 100 = 300. The other 200 wait in HAProxy's queue. With a queue timeout of 5 seconds and arrivals still at 1,000 per second, the excess of 500 requests per second joins the queue and waits until it times out, so within seconds many clients receive 503 errors. That looks bad, but the servers stay at 100 concurrent requests each and keep working instead of collapsing; and the 503s are quick and visible in the HAProxy statistics, which point to the real cause (slow database).
@@ -280,6 +303,13 @@ diagram:
   cold start = start microVM + load code + runtime init + your init
   warm start = send event to a frozen env (about a few ms)
   one env = one request at a time (standard mode)
+flow:
+  Event source [client: HTTP S3 or queue] -> Front end [gateway: auth and config] : invoke | The front end authenticates the request and checks the function configuration.
+  Front end -> Placement service [svc: warm env list] : find idle env? | The placement service tracks the idle environments of this function version. If one exists, this is a warm start.
+  Placement service -> Worker host [svc: local manager] : no idle env: start | With no idle environment, the service picks a host with free capacity. This is the cold start path.
+  Worker host -> MicroVM [worker: runtime and handler] : start + init code | The host starts a Firecracker micro-VM, mounts the code, starts the runtime and runs your initialization code.
+  Placement service -> Front end : environment ready | The service sends back the host and the slot that will run the request.
+  Front end -> MicroVM : event | Only now is the handler called. One environment runs one request at a time in standard mode.
 example: An image service saves uploads to S3, and a Lambda function must create a thumbnail. The function has 512 MB of memory and takes 200 ms per image. The service gets 10 million uploads in a month.
 Cost. Compute is 10,000,000 × 0.2 s × 0.5 GB = 1,000,000 GB-seconds. At roughly $0.0000167 per GB-second (x86 list price in a major US region; check current prices and the free tier), that is about $16.7. Requests are 10 million at about $0.20 per million, or $2. The total is under $20 a month for a service that would otherwise need at least one always-on server and the work to run it.
 Concurrency. The average rate is 10,000,000 / (30 × 86,400 s) = about 3.9 uploads per second. Average concurrency is 3.9 × 0.2 = 0.8, so one environment is often enough. But uploads come in bursts: say a customer uploads 3,000 photos in 10 seconds. That is 300 per second, so concurrency is 300 × 0.2 = 60 environments. Lambda can add up to 1,000 per 10 seconds, so all 60 start at once. Each cold start adds, say, 300 ms for an image library to load, so the first 60 images take about 500 ms instead of 200 ms and the rest are warm.
@@ -360,6 +390,12 @@ diagram:
                        | origin (Virginia)| <----------------------
                        +-----------------+  ~230 ms RTT from India
   anycast: same IP announced via BGP from all cities; routers pick path
+flow:
+  Client [client: user in Bengaluru] -> Edge [cdn: nearest city] : TLS over anycast | Every city announces the same IP ranges with BGP. Routers pick a path, so the user reaches a near city.
+  Edge -> Worker [worker: V8 isolate] : after DDoS and WAF | Kernel filters, TLS, rate limits, WAF and bot score run first. Then your Worker code runs in a V8 isolate.
+  Edge -> Client : cache hit | When the cache has the object, the edge answers at once. This takes a few ms.
+  Edge -> Upper cache [cdn: regional tier] : cache miss | On a miss, the edge asks a regional upper-tier cache before it goes to the origin.
+  Upper cache -> Origin [svc: Virginia] : fetch on warm connection | The origin is far away, about 230 ms RTT from India. A warm, reused connection avoids a new handshake.
 example: A shop's origin is in Virginia. A customer in Bengaluru has a round-trip time of about 230 ms to it. Without a CDN, a first request on a new HTTPS connection needs one round trip for the TCP handshake, one for TLS 1.3, and one for the request and response. That is 3 × 230 = 690 ms before the first byte of the page, plus server time.
 With Cloudflare, the user's nearest data centre is perhaps 10 ms away. For a cached image, the three round trips cost 3 × 10 = 30 ms, a 23-fold reduction. For a page that is not cached, the user still pays 30 ms for the handshakes at the edge, and the edge reuses an open connection to the origin, so the request needs only one origin round trip of 230 ms plus server time. That is about 260 ms plus server time instead of about 690 ms.
 Now load. The shop serves a 200 KB product image at 100 requests per second. With a 95% cache hit ratio, the origin sees 5 requests per second and 1 MB per second, instead of 100 requests per second and 20 MB per second. Multiply by tiered caching: 300 cities each missing once an hour would be 300 requests per hour per object to the origin, but with a regional upper tier, it falls to perhaps a dozen. During a flash sale, this is the difference between a smooth day and an overloaded origin.

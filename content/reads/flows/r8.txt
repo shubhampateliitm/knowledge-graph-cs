@@ -1,0 +1,129 @@
+# Batch r8: architecture flows for deep reads
+# skip settheory: Venn sets and a diagonal argument, no parts that send messages
+# skip statistics: curves and error numbers, no parts that send messages
+# skip control: one feedback loop and a table of gain limits
+# skip gametheory: payoff tables, no message flow
+# skip immune: selection stages of one process, not parts that send messages
+# skip homeostasis: one feedback loop and formulas
+# skip aiethics: list of questions per stage, not a message flow
+# skip photonics: fibre cross-section and a physical link, loses the point as boxes
+# skip crystal: circuit schematic and drift numbers
+# skip gfxapi: GPU pipeline stages with no messages between separate parts
+# skip slo: budget curve and alert table
+# skip formalverif: a decision chart of methods, not a message flow
+# skip graphics: rendering pipeline of stages and formulas
+# skip hci: design cycle and a plot
+# skip vpc: address layout and packet format
+# skip finops: reporting fan-out and a list of levers
+
+@@ usb
+flow:
+  Host driver [svc: CPU and RAM] -> xHCI controller [svc: TRB rings in RAM] : TRB in ring + doorbell | The driver builds 16-byte transfer blocks in rings in RAM, then writes a doorbell register to start the controller.
+  xHCI controller -> Hub [svc: tiered star] : IN token addr 5 ep 1 | The host starts every transfer. It polls the keyboard endpoint on a timer, because a device never speaks first.
+  Hub -> Keyboard [ext: ep1 IN interrupt] : IN token | The hub passes the token down to the keyboard, which has an 8-byte interrupt IN endpoint with a 10 ms interval.
+  Keyboard -> Hub : DATA1 8 bytes | The keyboard answers with a data packet that has 8 bytes and a 16-bit CRC. With no new key it sends NAK instead.
+  Hub -> xHCI controller : DATA1 8 bytes | The data packet goes up through the hub to the host controller.
+  xHCI controller -> Hub : ACK | The host closes the transaction with a handshake packet. A NAK would only mean "nothing yet, ask later", not an error.
+  xHCI controller -> Host driver : event ring + MSI-X | The controller, not the keyboard, interrupts the CPU. The event ring tells the driver that the transfer is done.
+  Hub -> Flash drive [ext: bulk 512-byte packets] : bulk IN and OUT | A flash drive on the same hub uses bulk transfers, which carry large data in 512-byte packets.
+
+@@ display
+flow:
+  Compositor [svc: KMS atomic commit] -> Frame buffers [store: A shown and B drawn] : draw next frame in B | The compositor draws into the buffer that is not shown. With two buffers this is double buffering.
+  Compositor -> Display controller [svc: planes blend timing] : commit: show B at vblank | The new address goes into shadow registers. Hardware copies it to the active registers only during vertical blank.
+  Frame buffers -> Display controller : pixels by DMA | Each plane reader fills a line buffer in raster order. The pixel clock never waits, so memory must keep up.
+  Display controller -> Monitor TCON [svc: timing controller] : HDMI or DP link | The controller blends, scales and colour-converts the planes. The encoder then sends pixels over the cable.
+  Monitor TCON -> Panel [ext: TFT with LCD or OLED] : gate and source drivers | Gate drivers switch one row at a time. Source drivers put a voltage on every column.
+  * Display controller: flip at 5.3 ms | If the flip comes in the middle of scanout, lines 1 to 358 show the new frame and the rest the old one: a tear at line 358.
+
+@@ prebid
+flow:
+  Prebid.js [client: in the page] -> Consent module [svc: TCF GPP or US string] : requestBids timeout 1000 | Prebid checks consent first. The module decides which bidders and user IDs are allowed.
+  Consent module -> Bidders [ext: A 320 B 480 C 250 ms] : bid request | Prebid sends one request to every allowed bidder at once. Each bidder has its own host, so the calls run in parallel.
+  Prebid.js ~> Prebid Server [svc: OpenRTB fan-out] : one request | In the server-side design the client sends a single call, and the server does the fan-out.
+  Prebid Server -> Bidders : OpenRTB per bidder | The server builds one OpenRTB request for each bidder and calls them with a time budget.
+  Bidders -> Prebid.js : bids: price + creative | Each answer is turned into a common bid object, checked against the floor and adjusted.
+  Bidders -x> Prebid.js : bid arrives at 1150 ms | The auction closed at 1000 ms, so this bid is thrown away whatever its price. The timeout trades revenue for page speed.
+  Prebid.js -> Ad server [ext: ad slot targeting] : hb_pb=1.80 hb_adid | Prebid picks the best bid and rounds it to a price bucket. Then it sets targeting keys on the ad server request.
+  Ad server -> Prebid.js : render hb_adid | The Prebid line item competes with direct deals and exchange demand. If it wins, Prebid draws the winning creative in the slot.
+
+@@ aurora
+flow:
+  Clients [client: SQL] -> Writer instance [svc: SQL engine + buffer pool] : transaction | Only one writer exists. It changes pages in memory and creates redo log records.
+  Writer instance -> Cluster volume [db: 6 copies in 3 AZs] : redo log records only | The engine never writes pages to storage. Each record goes to all six nodes of the 10 GB segment that owns the page.
+  Cluster volume -> Writer instance : ack from 4 of 6 | The record is durable when four of six nodes acknowledge. Nodes apply the log to pages in the background.
+  Writer instance ~> Reader instances [svc: up to 15] : redo stream | Readers use the same volume. They apply the log only to pages in their own cache. Lag is typically tens of milliseconds.
+  Reader instances -> Cluster volume : page read | A page that is not in the cache is read from one storage node, which has all records up to the needed log position.
+  Cluster volume ~> S3 backup [store: continuous backup] : backup | The volume is backed up to S3 all the time.
+  * Cluster volume: AZ-a lost | Four of six copies remain, so writes still reach the write quorum of 4. A lost zone plus one node loses no data.
+
+@@ sqs
+flow:
+  Producer [client: orders service] -> SQS queue [queue: 3 AZs] : SendMessage | SQS stores the message on many servers in several Availability Zones before it returns success.
+  SNS topic [topic: orders] ~> SQS queue : filtered copy | A common pattern: SNS sends a copy to each consumer's own queue. SNS splits the stream and SQS buffers it.
+  Consumer [worker: your code] -> SQS queue : ReceiveMessage long poll | The consumer asks for messages. SQS returns them with a receipt handle and hides them for the visibility timeout.
+  SQS queue -> Consumer : message hidden 30 s | The message is not removed. It is only hidden while the consumer works.
+  Consumer -> SQS queue : DeleteMessage at t=12 | Only now is the message gone. Delivery is at least once, so consumers must be idempotent.
+  Consumer -x> SQS queue : no delete by t=30 | The timer ends and the message is visible again with ReceiveCount 2. Another consumer can receive it.
+  SQS queue -> Dead-letter queue [queue: redrive policy] : after maxReceiveCount | With maxReceiveCount 5, the sixth receive moves the message to the dead-letter queue instead of delivering it.
+
+@@ realtime
+flow:
+  App [client: WebSocket] -> Gateway [gateway: 100k sockets] : connect + token | The gateway authenticates the client and holds the socket with an event loop. One machine can hold 100,000 or more connections.
+  Gateway -> Registry [cache: Redis] : register U on G2 | The registry keeps "user U is on gateway G2" with a time-to-live that heartbeats renew.
+  Gateway -> Pub/sub broker [topic: room:42] : subscribe room:42 | Each gateway subscribes to the rooms and users it holds, so the broker knows where to send events.
+  Chat service [svc: room owner] -> Pub/sub broker : publish room:42 msg 981 | The service gives each message in a channel a growing sequence number and publishes it to the room topic.
+  Pub/sub broker -> Gateway : msg 981 | Every gateway with at least one member of the room receives the message.
+  Gateway -> App : msg 981 | The gateway writes the message to the sockets of the room members.
+  App -x> Gateway : connection drops | Mobile and load balancer connections drop all the time. The client remembers the last number it saw.
+  App -> Gateway : last_seq=980 | On reconnect the client sends 980. The server replays 981 up to now from a short buffer or log.
+
+@@ objectstore
+flow:
+  Client [client: signed HTTP] -> Front end [gateway: auth throttle route] : PUT logs/0043.json | The front end checks the signature and permissions, throttles abusive callers and routes the request.
+  Front end -> Data placement [store: RS(10 4) erasure code] : 10 data + 4 parity | An object is cut into 14 fragments on 14 different disks. Any 10 rebuild it, so up to 4 disks can fail.
+  Front end -> Key index [db: sorted by key] : size etag fragment map | The index record holds size, checksum, version and where the fragments are. The index is partitioned and replicated.
+  Client ~> Front end : multipart 1000 parts | A 100 GB upload goes as many parts over 32 parallel connections. Complete publishes the object in one atomic step.
+  Front end -x> Client : 412 Precondition Failed | A second writer used If-None-Match: * on the same key. The check is atomic in the index, so it loses and picks 0044.
+
+@@ dfs
+flow:
+  Client [client: HDFS] -> NameNode [svc: namespace + block map] : create file | The NameNode keeps the directory tree and the block map in memory. It checks permissions.
+  NameNode -> Client : 3 DataNodes for block 1 | Rack awareness: the first copy on the writer's node, the second on another rack, the third on another node of that rack.
+  Client -> DataNode A [worker: rack 1] : 64 KB packets | The client opens a pipeline and sends the data in packets to the first DataNode.
+  DataNode A -> DataNode B [worker: rack 2] : forward packets | Each DataNode forwards the packets to the next one. Acknowledgements flow back along the chain.
+  DataNode B -> DataNode C [worker: rack 2] : forward packets | The third copy sits on another node of the second rack, so one lost rack loses no block.
+  NameNode -> JournalNodes [log: 3 edit log nodes] : edit log entry | Every change goes to the edit log and to a shared journal, so the standby can take over.
+  DataNode C -x> NameNode : heartbeat stops | DataNodes send a heartbeat every 3 seconds. After about 10.5 minutes of silence the node is declared dead.
+  NameNode -> DataNode A : copy missing blocks | The NameNode finds blocks with too few replicas and orders surviving nodes to copy them.
+
+@@ attribution
+flow:
+  Impressions [store: ID ts campaign] -> Identity graph [svc: IDs to household] : cookie device IP | Each event carries some identifier. The graph links the identifiers to a person or household with a confidence.
+  + Conversions [store: ID ts value] -> Identity graph : same identifiers
+  Conversions -x> Identity graph : no match found | If only 40% of conversions can be linked, the rest are invisible and the result is biased toward people you can match.
+  Identity graph -> Join job [worker: 14-day interval join] : household IDs | For each conversion, find exposures with the same ID between conversion time minus 14 days and conversion time.
+  Join job -> Credit rule [model: last linear decay] : exposures per conversion | The rule splits each conversion's value. Last touch gives 100% to the latest exposure; linear gives 1/n to each touch.
+  Join job -> Holdout test [worker: 10% random holdout] : exposed vs holdout | Credit rules measure correlation, not cause. A random holdout gives a control group that is alike in all but the ad.
+  * Holdout test: extra conversions | Compare the conversion rate of test and control with a z-test and a confidence interval. The gap is the effect of the ad.
+
+@@ dataquality
+flow:
+  Source [ext: data producer] -> Ingest job [worker: schema + freshness] : batch of rows | The cheapest place to check is the entrance, where data is close to its producer and the owner is known.
+  Ingest job -> Raw table [lake: raw] : checked rows | Each layer trusts only what the previous step has checked.
+  Raw table -> Clean job [worker: row rules] : rows | Row rules look at each row alone: not null, in a range, in an allowed set.
+  Clean job -> Silver table [lake: silver] : valid rows | Good rows go on to the next layer, where table rules check unique keys, counts and sums.
+  Clean job -x> Quarantine table [lake: bad rows + reason] : bad row | A rule about a few rows drops or quarantines them and lets the rest through. A critical rule can fail the whole job.
+  Ingest job ~> Metrics store [db: rows nulls quantiles age] : table metrics | Each step writes row count, null rate, distinct count, quantiles and time since last update.
+  Metrics store -> Anomaly monitor [worker: median +/- k MAD] : same-weekday history | The baseline for a Monday comes from earlier Mondays. Median and MAD stop one bad day from widening the limits.
+  Anomaly monitor -> Data owner [user: found by lineage] : alert + tables at risk | The alert goes to the owner found from lineage, with the tables that depend on the bad one.
+
+@@ tsdb
+flow:
+  Scraper [worker: scrape or write] -> Series index [search: inverted index] : hash(labels) -> series id | The label set is hashed to a series ID. A new series gets a new entry in the index.
+  Scraper -> WAL [log: on disk] : append sample | A write goes first to a write-ahead log, so recent data survives a crash.
+  Scraper -> Head block [db: open chunk per series] : timestamp + value | The head block holds recent points in memory, one open chunk for each series.
+  Head block ~> Blocks [store: 2 h blocks] : every about 2 h | The head is written out as an immutable block with its own index and a minimum and maximum time.
+  Query [client: PromQL] -> Series index : svc="cart" code=~"5.." | Sorted lists of series IDs for each label pair are intersected and merged. The result here is 9 12 40.
+  Query -> Blocks : chunks of series 9 12 40 | Only blocks whose time range overlaps the query are opened.
+  * Blocks: oldest block deleted | Retention is almost free. Data older than the limit goes by deleting whole block directories, with no row-by-row delete.

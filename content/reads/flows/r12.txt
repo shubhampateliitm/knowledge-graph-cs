@@ -1,0 +1,91 @@
+# Batch r12: 8 converted (delta pinot streamproc cdc rag replication wal lsm); the others are skipped below.
+# skip jvm: compiler tiers, heap regions and object layout; no messages between parts
+# skip nvgpu: chip block layout and memory bandwidth numbers; one device
+# skip dl: forward and backward pass of one network plus a memory table
+# skip llm: stack of layers inside one model
+# skip llmserving: memory pool layout, block tables and a batching timeline
+# skip kvcache: cache layout in memory and a formula
+# skip btree: tree of keys and a page byte layout
+# skip vmem: address bit fields and page table walk
+# skip memhier: cache address bit fields and set layout
+# skip gc: object graph with marking colours
+# skip linalg: matrices and a formula
+# skip transistor: device cross-section and a circuit
+
+@@ delta
+flow:
+  Writer [worker: Spark writer] -> Data files [store: Parquet in S3] : write part-1250 | The writer, based on version 42, first writes new Parquet data files. Existing data files are never edited.
+  Writer -> Delta log [store: _delta_log in S3] : put-if-absent 43.json | The writer tries to create the next log file. If the create works, the commit is done.
+  Writer -x> Delta log : 43.json exists | Another writer took number 43 first. The writer checks for conflicts, then retries with the next number or fails.
+  Reader [client: query engine] -> Delta log : read _last_checkpoint | A small file names the newest checkpoint, here version 40. The reader avoids a slow directory listing.
+  Reader -> Delta log : load 40, apply 41 and 42 | The reader loads the checkpoint, then lists and applies only the log files after it. The result is the active files at version 42.
+  Reader -> Data files : read active files | Reader skips files whose min and max values cannot match the filter, and reads the rest.
+
+@@ pinot
+flow:
+  Kafka [stream: ads 32 partitions] -> Server A [svc: CONSUMING p0 seg 9] : p0 records | A server consumes its Kafka partition into the CONSUMING segment 9, and keeps older segments ONLINE.
+  Server A ~> Deep store [store: S3] : sealed segments | Sealed segments are copied to the deep store in the background.
+  Controller [svc: Controller + Helix] -> Server A : ideal state | The controller keeps the ideal state and the external view in ZooKeeper. Servers act to make the view match the ideal state.
+  Controller -> Broker [svc: routes queries] : routing table | Brokers build their routing tables from the external view, so a query goes only to a copy that is really loaded.
+  Client [client: SQL] -> Broker : SQL query | The broker prunes segments by time and partition.
+  Broker -> Server A : scatter | The broker sends the query to the servers that hold the relevant segments.
+  Server A -> Broker : partial aggregates | Each server returns a partial result. The broker merges them.
+  Broker -> Client : result | The client gets one merged result.
+
+@@ streamproc
+flow:
+  Kafka input [topic: partitions p0 and p1] -> Sources [worker: source tasks] : records | Each source task reads one Kafka partition and creates watermarks from the event times it reads.
+  Sources -> Count by key [worker: count keys A and B] : shuffle by key | After the shuffle, each counting task receives records from every source.
+  * Count by key: watermark 9:00 | Source 0 has watermark 9:03 and source 1 has 9:00. The task uses the minimum. Window [8:55 9:00) fires. Window [9:00 9:05) waits.
+  Sources -> Count by key : barrier 7 | A barrier travels in the stream. Records to its right belong to checkpoint 7.
+  Count by key -> Sink [worker: Kafka sink] : counts | The counting task saves its state with offsets p0 1840 and p1 977, then sends counts to the sink.
+  Sink -> Kafka output [topic: Kafka transaction] : commit since checkpoint 6 | When checkpoint 7 is complete, the sink commits the output written since checkpoint 6.
+
+@@ cdc
+flow:
+  App [client: application] -> PostgreSQL [db: orders and WAL] : INSERT UPDATE DELETE | Every change goes to the write-ahead log first.
+  * PostgreSQL: WAL has LSN 1A/52A3B2F0 | The WAL is complete, in commit order, and each record has a position, the LSN.
+  PostgreSQL -> Debezium [worker: Kafka Connect] : logical decoding | A replication slot named debezium keeps the consumer position. Changes are sent only when their transaction commits.
+  * Debezium: offset is the last LSN sent | Debezium stores the last LSN it sent, so it can resume from there after a restart.
+  Debezium -> Orders topic [topic: db.public.orders] : key = order_id | The topic has 12 partitions and is compacted. All changes of one order go to the same partition.
+  Debezium -> Orders topic : tombstone 991:null | After a delete event, a tombstone lets compaction remove the key.
+  Orders topic -> Delta table [lake: Delta MERGE], Search index [search: index], Cache [cache: delete key] : change events | Each consumer applies the same events in order and stays in sync with the database.
+
+@@ rag
+flow:
+  Documents [store: source documents] ~> Indexes [search: HNSW and BM25] : chunk, embed, terms | Offline: documents are cut into chunks of 300 to 500 tokens, embedded in 1,024 dimensions and added to a term index.
+  User [user: asker] -> Search service [svc: hybrid search] : question | The question is embedded. This takes a few milliseconds.
+  Search service -> Indexes : vector and BM25 top 50 | Vector search finds meaning. BM25 finds exact strings such as an error code.
+  Indexes -> Search service : two ranked lists | Reciprocal rank fusion merges the lists. Then the user's ACL and superseded documents are filtered out.
+  Search service -> Re-ranker [model: cross-encoder] : 80 candidates | The cross-encoder reads the question with each candidate and keeps the best 6.
+  Re-ranker -> LLM [model: answer model] : instructions + 6 chunks | The prompt has instructions, 6 chunks with id, title and date, and the question.
+  LLM -> User : answer with [chunk ids] | The answer cites chunk ids, and each cited id must have been in the context.
+
+@@ replication
+flow:
+  Client [client: application] -> Primary [db: primary zone A] : COMMIT | The primary writes the commit to its WAL at position 5/3A000000.
+  Primary -> Standby B [db: sync standby] : WAL 5/3A000000 | The sync standby gets the WAL over TCP.
+  Standby B -> Primary : flushed 5/3A000000 | The standby reports that it flushed the log. The primary knows the write is safe.
+  Primary -> Client : ok | The client gets OK only after standby B flushed.
+  Primary ~> Replica C [db: async replica] : WAL stream | The async replica gets the same log, but the primary does not wait for it.
+  * Replica C: replay 5/39D40000 | Replica C is behind: lag is about 2.9 MB, or about 0.3 seconds. A reader there can see old data.
+
+@@ wal
+flow:
+  Client [client: transaction T7] -> Buffers [cache: shared buffers] : update pages A and B | The pages change in memory only. Their page LSNs are 100 and 180.
+  Buffers -> WAL [log: WAL on disk] : append LSN 100 and 180 | The log records go to the log first.
+  Client -> WAL : COMMIT T7 | At commit, the log is flushed with fsync up to LSN 200.
+  WAL -> Client : OK | Only after the flush does the client get OK. The data pages are not written yet.
+  Buffers ~> Table files [store: table files] : write pages later | A page may be written only after the WAL up to its page LSN is durable.
+  * Table files: crash | After a crash, recovery starts at the last checkpoint, LSN 080, and replays the log.
+  WAL -> Table files : redo if page LSN is lower | Redo skips a record when the page already has a higher LSN. T7 has a COMMIT record and is kept. T8 has none.
+
+@@ lsm
+flow:
+  Client [client: application] -> WAL [log: WAL] : put(k v) | The write is appended to the log with fsync first, so a crash does not lose it.
+  Client -> Memtable [cache: skip list in memory] : put(k v) | The write also goes to the memtable, which is sorted and fast.
+  Memtable ~> L0 [store: L0 SST files] : flush at 64 MB | A full memtable becomes a new sorted file in L0. L0 files can overlap.
+  L0 ~> Levels [store: L1 to L4] : compaction k-way merge | Compaction merges files into the next level without overlap. L1 holds 256 MB and each level is 10 times larger.
+  Client -> Memtable : Get(k) | A read looks in the active memtable first, then in the immutable memtables.
+  Client -> L0 : Get(k) | Then it checks the L0 files, newest first.
+  Client -> Levels : Get(k) | Then one file per level, and the Bloom filter is checked first.

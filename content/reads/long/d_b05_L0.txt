@@ -185,6 +185,15 @@ diagram:
                          -> journal (group commit, 100 ms)
                          -> oplog entry -> secondaries pull
                          -> checkpoint to disk every 60 s
+flow:
+  Application [client: driver] -> mongos [gateway: router] : insert with shard key | The shard key splits a collection into chunks, key ranges of up to 128 MB. The router sends the write to one shard.
+  mongos -> Config servers [db: chunk to shard map] : routing table | The config servers store the routing table. The router caches it.
+  mongos -> Shard A primary [db: replica set] : write, w majority | The primary journals the write in group commits, every 100 ms by default.
+  Shard A primary -> Secondary 1 [db: pulls the oplog], Secondary 2 [db: pulls the oplog] : oplog entry | Each write is also an idempotent oplog record. The secondaries pull it and apply it in batches.
+  Shard A primary -> mongos : ack after majority | With w majority the client waits until a majority has the write in its journal. It then survives a failover.
+  mongos -> Shard B [db: replica set] : query without shard key | A query without the shard key goes to every shard and the results are merged. This is scatter-gather.
+  Shard A primary -x> Secondary 1 : heartbeats stop | After 10 seconds without heartbeats a secondary starts an election in a new term.
+  * Secondary 1: new primary | The member with the newest oplog that wins a majority becomes primary. Writes that never reached a majority are rolled back.
 example: An IoT platform stores sensor readings: 50,000 inserts per second, each document about 1 KB, from 2 million devices. The team plans 10 shards. The first design uses the shard key { ts: 1 }, the reading timestamp. Every new reading has a larger timestamp than the last, so every insert lands in the chunk with the highest range, on one shard. That shard receives 50,000 inserts per second while nine shards sit idle, and the balancer keeps splitting and moving chunks behind it. This is the classic monotonic shard key mistake.
 The second design uses { device_id: "hashed" }. Hashing spreads devices evenly, so each shard receives about 50,000 / 10 = 5,000 inserts per second, or about 5 MB per second of new data. The query "readings of device D in the last hour" includes the shard key by equality, so mongos sends it to one shard. An index on { device_id: 1, ts: -1 } then finds the hour's readings with one index range scan. The query "average temperature of all devices in the last 5 minutes" has no device_id, so it goes to all 10 shards, each scans its own part with an index on ts, and mongos merges 10 partial results. That is acceptable for a dashboard every minute, but not for 10,000 requests per second.
 A third design avoids one document per reading. A "bucket" document holds one device's readings for one hour. At one reading per minute, that is 60 readings of about 100 bytes, so 6 KB per document instead of 60 documents of 1 KB. The number of documents falls by 60 times, index entries fall by the same factor, and reading a device's hour is one document fetch. (Time-series collections do this bucketing automatically.) The limit is the 16 MB document size: an unbounded array, such as every reading a device has ever sent, would reach 16 MB after about 160,000 readings of 100 bytes, which is why buckets are bounded by time.
@@ -334,6 +343,15 @@ diagram:
         |
         v
   WAL archived to S3 (backup, PITR)   Streams -> Lambda, GSIs
+flow:
+  Client [client: SDK over HTTPS] -> Request router [gateway: auth and routing] : PutItem | The router checks the request and permissions. Admission control decides whether to accept it.
+  Request router -> Metadata service [svc: cached in RAM] : which partition? | The partition key is hashed. Each partition owns a range of hash values.
+  Request router -> Leader replica [db: AZ-a partition P7] : write item | The leader checks any condition and gives the write a place in the write-ahead log.
+  Leader replica -> Replica AZ-b [db: WAL and B-tree], Replica AZ-c [db: WAL and B-tree] : log record | The leader sends the log record to its two peers. Each replica is in a different Availability Zone.
+  Replica AZ-b -> Leader replica : record stored | When two of three replicas have the record, including the leader, the write is acknowledged.
+  Leader replica -> Request router : ack at 2 of 3 | Strong reads go to the leader. An eventually consistent read can go to any replica and costs half as much.
+  Leader replica ~> S3 log archive [store: backups and PITR] : archived WAL | The write-ahead logs are archived to S3. This gives backups and point-in-time recovery for the last 35 days.
+  * Replica AZ-b: becomes leader | If the leader fails, its lease runs out and a peer becomes leader. A replica first asks the others whether they can reach it.
 example: An ad-tech service counts impressions per campaign and stores user events. First, the events table. It receives 5,000 writes per second of 1 KB items, with partition key user_id and sort key event_time. Each write costs 1 WCU, so the table needs 5,000 WCU, at least 5 partitions' worth of write capacity, and with millions of users the load spreads evenly. In on-demand mode in us-east-1, writes cost $0.625 per million, so the monthly cost is 5,000 × 2,592,000 seconds ≈ 13 billion writes ≈ $8,100. With provisioned capacity at about $0.00065 per WCU-hour, 5,000 WCU for 720 hours costs about $2,340. At steady, predictable load provisioned capacity is roughly 3.5 times cheaper; on-demand wins when traffic is spiky or mostly idle.
 Now add two global secondary indexes, each projecting the whole item. Every write now also updates two index tables, so the write cost triples: about 15,000 WCU in total. This is the most common surprise in DynamoDB bills. Projecting only the attributes each index query needs (KEYS_ONLY or INCLUDE) reduces the cost of each index write.
 Next, reads. A dashboard reads 20,000 items per second of 6 KB each. A strongly consistent read of 6 KB costs ⌈6 / 4⌉ = 2 RCU, so 40,000 RCU. Eventually consistent reads cost half, 20,000 RCU. If the dashboard can accept data that is up to a second old, that halves the read bill.

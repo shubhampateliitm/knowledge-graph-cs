@@ -32,6 +32,13 @@ diagram:
 
   checkpoint 7 = operator state + offsets {p0: 1840, p1: 977}
     complete -> sink commits the output written since checkpoint 6
+flow:
+  Kafka input [topic: partitions p0 and p1] -> Sources [worker: source tasks] : records | Each source task reads one Kafka partition and creates watermarks from the event times it reads.
+  Sources -> Count by key [worker: count keys A and B] : shuffle by key | After the shuffle, each counting task receives records from every source.
+  * Count by key: watermark 9:00 | Source 0 has watermark 9:03 and source 1 has 9:00. The task uses the minimum. Window [8:55 9:00) fires. Window [9:00 9:05) waits.
+  Sources -> Count by key : barrier 7 | A barrier travels in the stream. Records to its right belong to checkpoint 7.
+  Count by key -> Sink [worker: Kafka sink] : counts | The counting task saves its state with offsets p0 1840 and p1 977, then sends counts to the sink.
+  Sink -> Kafka output [topic: Kafka transaction] : commit since checkpoint 6 | When checkpoint 7 is complete, the sink commits the output written since checkpoint 6.
 mistakes: People often think a watermark is a guarantee that all earlier events have arrived. In fact it is an estimate, usually based on how out of order the data has been so far. Events can and do arrive after it. Every pipeline needs an explicit policy for them: drop them, send them to a side output, or accept them for an allowed-lateness period and emit corrections.
 People often think "exactly-once" means each record is processed only once. In fact, after a failure the job rewinds to the last checkpoint and processes the replayed records again. What happens exactly once is the effect on checkpointed state and on transactional sinks. Side effects outside that boundary, such as calling an HTTP API or writing to a database without transactions, can still happen twice, so they must be idempotent.
 People often think processing-time windows are a simpler choice that gives the same answer. In fact processing-time results depend on when the job runs. If you replay yesterday's data after a bug fix, all of it falls into the windows of the replay time, and the numbers are different. Event-time results are the same on every replay. Processing time is fine for measuring the pipeline itself (records per second), not for business results.
@@ -80,6 +87,14 @@ diagram:
             |               |              |
             v               v              v
       [Delta MERGE]   [search index]  [cache delete]
+flow:
+  App [client: application] -> PostgreSQL [db: orders and WAL] : INSERT UPDATE DELETE | Every change goes to the write-ahead log first.
+  * PostgreSQL: WAL has LSN 1A/52A3B2F0 | The WAL is complete, in commit order, and each record has a position, the LSN.
+  PostgreSQL -> Debezium [worker: Kafka Connect] : logical decoding | A replication slot named debezium keeps the consumer position. Changes are sent only when their transaction commits.
+  * Debezium: offset is the last LSN sent | Debezium stores the last LSN it sent, so it can resume from there after a restart.
+  Debezium -> Orders topic [topic: db.public.orders] : key = order_id | The topic has 12 partitions and is compacted. All changes of one order go to the same partition.
+  Debezium -> Orders topic : tombstone 991:null | After a delete event, a tombstone lets compaction remove the key.
+  Orders topic -> Delta table [lake: Delta MERGE], Search index [search: index], Cache [cache: delete key] : change events | Each consumer applies the same events in order and stays in sync with the database.
 mistakes: People often think polling with an updated_at column is a cheap, equal form of CDC. In fact it misses hard deletes and every update that is overwritten between two polls. It can also skip rows for ever: a transaction that sets updated_at = 10:00:00 but commits at 10:00:05 becomes visible after the poller has already moved its cursor past 10:00:03. Log-based capture reads in commit order and has neither problem.
 People often think log-based CDC is free for the source database. In fact it has real costs. wal_level=logical adds information to the WAL, and REPLICA IDENTITY FULL logs the whole old row on every update and delete, which can multiply WAL volume for wide tables. Decoding runs on the database server and uses CPU there, and a lagging slot keeps WAL on disk. These costs are usually small, but they must be measured on a busy primary.
 People often think that turning on exactly-once settings makes CDC consumers safe from duplicates. Kafka Connect can be configured for exactly-once delivery from source connectors (KIP-618), which removes duplicates inside Kafka. But the consumer's write into a search index, cache or Delta table is a separate system. A consumer that crashes after writing but before committing its offset will apply the same event again. Consumers still need idempotent applies, for example "upsert only if this LSN is newer than the stored one".
@@ -463,6 +478,14 @@ diagram:
                                  LLM -> answer citing [chunk ids]
                                   |
               check each cited id was in the context -> show links
+flow:
+  Documents [store: source documents] ~> Indexes [search: HNSW and BM25] : chunk, embed, terms | Offline: documents are cut into chunks of 300 to 500 tokens, embedded in 1,024 dimensions and added to a term index.
+  User [user: asker] -> Search service [svc: hybrid search] : question | The question is embedded. This takes a few milliseconds.
+  Search service -> Indexes : vector and BM25 top 50 | Vector search finds meaning. BM25 finds exact strings such as an error code.
+  Indexes -> Search service : two ranked lists | Reciprocal rank fusion merges the lists. Then the user's ACL and superseded documents are filtered out.
+  Search service -> Re-ranker [model: cross-encoder] : 80 candidates | The cross-encoder reads the question with each candidate and keeps the best 6.
+  Re-ranker -> LLM [model: answer model] : instructions + 6 chunks | The prompt has instructions, 6 chunks with id, title and date, and the question.
+  LLM -> User : answer with [chunk ids] | The answer cites chunk ids, and each cited id must have been in the context.
 mistakes: People often think vector search returns passages that answer the question. In fact it returns passages whose embeddings are close to the question's embedding, and a question is often closest to other questions, complaints or titles that repeat its words. That is why query rewriting, hybrid search and re-ranking help: they move the search from "texts that sound like the question" toward "texts that contain the answer".
 People often treat a similarity score as an absolute measure, for example "above 0.8 means relevant". In fact score ranges depend on the embedding model, the domain and even the length of the texts, and a threshold tuned on one corpus fails on another. Use ranks, re-rankers and a labelled evaluation set, and re-tune any threshold whenever the model or corpus changes.
 People often think a re-ranker improves recall. In fact it can only reorder the candidates it receives. If the right passage is not in the top 50 or 100 that retrieval returned, no re-ranker can bring it back. Measure recall at the candidate stage first; the re-ranker improves precision, meaning which few passages reach the prompt.
@@ -613,6 +636,13 @@ diagram:
                               /              \
                      keys n..s: same    keys t..z: differs
                                         -> copy only keys t..z
+flow:
+  Client [client: application] -> Primary [db: primary zone A] : COMMIT | The primary writes the commit to its WAL at position 5/3A000000.
+  Primary -> Standby B [db: sync standby] : WAL 5/3A000000 | The sync standby gets the WAL over TCP.
+  Standby B -> Primary : flushed 5/3A000000 | The standby reports that it flushed the log. The primary knows the write is safe.
+  Primary -> Client : ok | The client gets OK only after standby B flushed.
+  Primary ~> Replica C [db: async replica] : WAL stream | The async replica gets the same log, but the primary does not wait for it.
+  * Replica C: replay 5/39D40000 | Replica C is behind: lag is about 2.9 MB, or about 0.3 seconds. A reader there can see old data.
 mistakes: People often think that W + R > N makes a leaderless store strongly consistent. In fact the overlap guarantees only that a read touches a replica with the newest successful write. Sloppy quorums break the overlap. A write that reached one replica and then reported failure may still be returned by later reads. Concurrent writes resolved by last-writer-wins depend on clocks that can be wrong. Dynamo-style stores with quorums are still not linearizable.
 People often think synchronous replication means zero data loss in every case. In fact the guarantee lasts only while the synchronous replica is healthy. PostgreSQL then blocks commits until a synchronous standby answers, which turns a replica failure into an outage unless several candidates are configured. MySQL semi-synchronous replication instead falls back to asynchronous mode after a timeout (10 seconds by default), silently removing the guarantee. Know which behaviour your system has and alert on it.
 People often think replication lag is always a few milliseconds, so stale reads are rare. In fact lag jumps during write bursts, large batch updates, schema changes and long queries on the replica. A PostgreSQL standby pauses replay for up to 30 seconds by default (max_standby_streaming_delay) when a query on it conflicts with incoming changes. Read-after-write logic must handle lag of seconds or minutes, not only milliseconds.

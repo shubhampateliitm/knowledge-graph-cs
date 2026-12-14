@@ -598,6 +598,14 @@ diagram:
 
    partition status:  sessions  10-20 10-21 10-22 10-23 10-24 10-25
                                  ok    ok    ok   FAIL   ok   missing
+flow:
+  Daemon [worker: automation ticks] -> Event log [db: PostgreSQL] : read asset state | On each tick the daemon reads the event log and checks each asset's AutomationCondition.
+  * Daemon: eager condition true | An upstream partition was updated and no dependency is missing, so the daemon requests a run.
+  Daemon -> Run worker [worker: executes steps] : launch run, execution plan | The run launcher starts a run worker. It runs the steps of the plan in order of dependencies.
+  Run worker -> Event log : step events, results | Each step writes structured events: started, materialized with metadata, and check results.
+  Run worker -x> Event log : blocking check failed | A failed blocking check stops downstream automation from using bad data.
+  Reader [user: data engineer] -> Webserver [svc: UI and GraphQL] : open asset catalog | The webserver shows each partition of an asset as fresh, stale or missing.
+  Webserver -> Event log : query partition status | The catalog is built from the event log, for example partition 10-23 failed and 10-25 is missing.
 example: A team has three assets. raw_events is partitioned daily and loaded from S3 (3 minutes per partition). sessions is partitioned daily and computed from the same day of raw_events (6 minutes per partition). weekly_report is partitioned weekly and depends on the seven daily partitions of sessions in its week (4 minutes per partition).
 Step 1, a backfill. The team adds the pipeline and wants 90 days of history, which covers about 13 weeks. Dagster's request is 90 raw_events partitions, 90 sessions partitions and 13 weekly_report partitions: 193 materializations. Total work is 90 × 3 + 90 × 6 + 13 × 4 = 270 + 540 + 52 = 862 minutes. With a concurrency limit of 10 steps at once, the lower bound on wall-clock time is 862 / 10 ≈ 86 minutes; in practice it is a little longer because a week's report must wait for its seventh day.
 Step 2, automation. sessions has AutomationCondition.eager(), and weekly_report has on_cron for Monday 06:00. On Tuesday the partner's file for Monday is late; raw_events for that day materializes at 05:10. On the next daemon tick, Dagster sees that sessions for that day has a newer upstream materialization and requests it; it finishes at 05:16. No schedule had to be moved, because the trigger is the data. The weekly report for the previous week was built on Monday at 06:00, after the cron tick, because all seven of its sessions partitions existed by then; if one had been missing, the condition would have waited for it.

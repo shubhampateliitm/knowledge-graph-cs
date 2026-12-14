@@ -37,6 +37,14 @@ diagram:
       |  3. drop campaigns with count >= cap
       v
   eligible: C2, C5  -> bid
+flow:
+  Bid request [client: user U7] -> Decision service [svc: bidder] : bid request | A bid request arrives for user U7. The service must decide which campaigns may bid.
+  Decision service -> Identity graph [svc: user to node] : 1. resolve ID | U7 is mapped to a person node, N42, so all devices share one count.
+  Decision service -> Counter store [db: sharded by hash N42] : 2. read counters of N42 | One read returns the counts of all campaigns, such as C1 3 per day and C2 1 per day.
+  Decision service -> Bid request : 3. eligible C2 C5 | Campaigns with count at or over the cap are dropped. The rest can bid.
+  Beacon [client: impression beacon] ~> Stream [stream: Kafka] : user U7 camp C2 | Later an impression beacon arrives. It goes into a stream, away from the bid path.
+  Stream ~> Counter updater [worker: updates counts] : event | The updater reads the stream.
+  Counter updater ~> Counter store : 4. +1 | The updater adds 1 to the count of campaign C2 for node N42.
 example: Take a cap of 3 exposures per rolling 24 hours for campaign C2, with hourly buckets. A person (node N42) has these confirmed impressions: 2 at 09:00, 1 at 14:00 today. The stored record is buckets {09h: 2, 14h: 1}. At 20:00 a bid request arrives. The service sums buckets inside the last 24 hours: 2 + 1 = 3. This equals the cap, so C2 is removed from the candidate list, and the bidder bids with other campaigns. No ad of C2 is shown.
 At 09:30 the next day, the 09h bucket from yesterday is 24.5 hours old and falls outside the window, so the sum is only 1 (the 14h bucket). C2 is eligible again. A fixed daily window would have reset this person at midnight instead. With hourly buckets the error is at most one hour at the window edge: the bucket from 09:00 would still be counted at 09:30 if we included whole buckets that overlap the window. Many systems choose to count a bucket if any part of it is inside the window, which errs on the side of showing fewer ads.
 Now the stale-counter case. Say the count is 2 of 3, and two bid requests for N42 arrive within 50 ms: one for a phone app, one for the TV. Both read 2, both pass the check, both bid, and both win. When the two impression events arrive, the counter reaches 4. One ad too many was shown: over-delivery of 1 out of 3, or 33% for this person. Is it a problem at scale? Suppose 1% of people are in a burst like this. Then total over-delivery is about 0.33 × 1% ≈ 0.3% of exposures, which is small. To reduce it further, the service can write a pending marker at bid time: `INCR` a key `pend:N42:C2` with a 5-second TTL, and count the sum (confirmed + pending) in the next decision. The second request now sees 3 and drops C2. The price is under-delivery: if the first bid loses the auction (typical win rates are 10% to 30%), the person is blocked for up to 5 seconds without having seen the ad. It is a small price for most campaigns.
@@ -685,6 +693,10 @@ diagram:
    2. queue has room?   -> enqueue
    3. threads < max?    -> start an extra thread
    4. else              -> rejection policy
+flow:
+  Producers [client: request threads] -> Bounded queue [queue: tasks t5 t6 t7] : submit task | Request threads submit tasks. The queue has a fixed size, so memory cannot grow without limit.
+  Bounded queue -> Workers [worker: N threads] : take | A condition variable wakes a worker when the queue is not empty. Each worker loops: take a task, run it.
+  Bounded queue -x> Rejection policy [svc: block or caller-runs] : else reject | A new task goes through four steps: below core threads start one, queue has room enqueue, below max threads start extra, else reject.
 example: A service has 8 cores. Each request does 5 ms of CPU work and then waits 45 ms for a database. What pool size is right, and what happens at a burst?
 Step 1: the compute time is C = 5 ms and the wait is W = 45 ms, so W/C = 9. For full CPU use the formula gives 8 × 1.0 × (1 + 9) = 80 threads. In practice, you target 70% to 80% CPU use, which gives 8 × 0.75 × 10 = 60 threads. The maximum throughput with this pool is the CPU limit: 8 cores / 5 ms = 1,600 requests per second. At 1,000 requests per second, Little's law gives 1000 × 0.05 = 50 requests in flight, so 60 threads cover the average with a margin of 10.
 Step 2: a burst. Suddenly 3,000 requests arrive in one second (3× the pool's capacity of 1,600). In that second 1,600 can complete, and 1,400 remain waiting. With an unbounded queue the backlog grows by about 1,400 tasks per second while the burst lasts, and each new task waits longer. After a 10-second burst the queue holds about 14,000 tasks, and a new request waits about 14,000 / 1,600 ≈ 8.75 seconds before it even starts. Clients time out after 2 seconds and retry, which adds more load, and all of the work done on requests whose clients have given up is wasted. The service looks busy and produces nothing useful.
@@ -967,6 +979,11 @@ diagram:
   training:  groups of docs per query, labels 0..4
   loss:      pair (i better than j): lambda = RankNet grad x |dNDCG|
   boosting:  fit a tree to the lambdas, add it, repeat
+flow:
+  Query [client: cheap flights to goa] -> Retrieval [search: BM25 or vector] : query | Stage 1 finds 1,000 candidate documents in about 5 ms.
+  Retrieval -> LambdaMART [model: 500 trees 100 features] : 1,000 docs | Each document gets features such as bm25 of title, age, ctr and price. The score is a sum of tree outputs, about 2 ms.
+  LambdaMART -> Cross-encoder [model: transformer] : top 50 | A transformer reads the query and each document together. This takes about 10-50 ms on a GPU for 50 documents.
+  Cross-encoder -> Results page [client: top 10] : top 10 | The best 10 documents form the results page. Each stage sees fewer documents but costs more per document.
 example: One query has four candidate documents. The labels (0 to 4 scale; here 3, 2, 0, 1) are for the documents d1, d2, d3, d4, and the model currently ranks them in that order, so the list is [3, 2, 0, 1].
 Step 1: compute the current DCG using the gain \( 2^{rel} - 1 \) and the discount \( \log_2(i+1) \). Position 1: 7 / 1 = 7. Position 2: 3 / 1.585 = 1.893. Position 3: 0. Position 4: 1 / 2.322 = 0.431. DCG = 9.324.
 Step 2: compute the ideal DCG with the order [3, 2, 1, 0]: 7 + 1.893 + 1 / 2 + 0 = 9.393. So NDCG = 9.324 / 9.393 = 0.993. The ranking is already almost perfect.

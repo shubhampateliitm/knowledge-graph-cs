@@ -276,6 +276,14 @@ diagram:
 
   server on leaf1 -> leaf1 -> any spine -> leaf3 -> server
   (4 equal-cost paths: one through each spine)
+flow:
+  Host A [client: MAC A port 1] -> Switch S [gateway: 4 ports] : frame A to B | Host A sends a frame for B. The switch does not know B yet.
+  * Switch S: learn A=1 | The switch reads the source MAC and records that A is on port 1.
+  Switch S -> Host B [client: MAC B port 2], Host C [client: MAC C port 3], Host D [client: MAC D port 4] : flood to ports 2 3 4 | B is unknown, so the switch floods the frame to all other ports.
+  Host B -> Switch S : frame B to A | Host B answers. The switch learns that B is on port 2.
+  Switch S -> Host A : port 1 only | A is known now, so the reply goes to port 1 only and no flood is needed.
+  Host C -> Switch S : frame C to A | Host C sends a frame to A. The switch learns that C is on port 3.
+  * Switch S: A=1 B=2 C=3 | The MAC table now holds three entries, and later frames to A, B or C go to one port.
 example: Part 1, learning. A four-port switch starts with an empty table. A (port 1) sends to B. The switch records A = port 1. B is unknown, so it floods the frame out of ports 2, 3 and 4. C and D discard it (the destination is not theirs); B accepts it. B replies to A. The switch records B = port 2, finds A in the table, and sends the frame only out of port 1. From now on A and B talk directly, and C and D see nothing of it. The table has two entries after two frames.
 Part 2, serialization time. A full frame is 1,538 bytes on the wire (1,500 payload, 18 header and checksum, 20 preamble and gap), which is 12,304 bits. At 1 Gbit/s that takes 12.3 µs; at 10 Gbit/s 1.23 µs; at 100 Gbit/s 0.12 µs. Light in fibre or electrical signals in copper travel at about two thirds of the speed of light, roughly 5 µs per kilometre. So a 100 m cable adds 0.5 µs, which is comparable to one serialization at 10 Gbit/s. In a data centre, a path of five switch hops with 1 µs per hop is around 5 to 10 µs one way, and most of the 100 µs or so round trip that applications see is software, not the wire.
 Part 3, incast. A Spark reducer (the client) fetches 40 shuffle blocks of 64 KB from 40 different executors at once. The reducer's switch port runs at 10 Gbit/s and has a buffer of about 256 KB for it. All 40 responses arrive within microseconds: 40 × 64 KB = 2.56 MB. The port can drain 2.56 MB in about 2 ms, but only 256 KB fits in the buffer, so roughly 2.3 MB is dropped. The senders' TCP then waits for a retransmission timeout, which is often a minimum of 200 ms on Linux by default. A transfer that should take 2 ms takes more than 200 ms. Fixes are lower minimum retransmission timeouts, shared deep buffers, ECN-based congestion control such as DCTCP, limiting how many fetches run at the same time, and spreading requests in time.
@@ -832,6 +840,15 @@ diagram:
   close(4)          -->    FIN, then TIME_WAIT 60 s (closer only)
 
   limits: fds (ulimit -n) | accept backlog | ephemeral ports 28,232
+flow:
+  Server program [worker: bind 8080 listen 128] -> Kernel socket [svc: TCP state] : socket bind listen | The program asks for a TCP endpoint, claims port 8080 and marks it as accepting connections.
+  Client [client: remote machine] -> Kernel socket : SYN | The kernel answers the SYN for port 8080 itself. The program does not need to run for the handshake.
+  Kernel socket -> Accept queue [queue: finished connections] : handshake done ACK | After the three-way handshake, the connection waits in the accept queue.
+  Accept queue -> Server program : accept gives fd 4 | The program takes one finished connection and gets a new descriptor for that client.
+  Client -> Kernel socket : data | Incoming data goes into the receive buffer of that socket. The program reads it with recv.
+  Server program -> Kernel socket : send data | The kernel keeps the data in the send buffer until the client acknowledges it, then frees it.
+  Kernel socket -> Client : data | The kernel sends the data to the client and waits for the ACK.
+  * Kernel socket: FIN then TIME_WAIT 60 s | After close, the side that closed first keeps the socket in TIME_WAIT for 60 seconds.
 
 example: A minimal echo server shows the sequence. It calls socket, bind to port 7000, listen, then loops on accept. A client connects, sends "hello" and waits. The server's recv returns 5 bytes, and its send writes them back. When the client closes, the server's recv returns 0 and the server closes the descriptor.
 Now the numbers. First, the framing problem. A client sends two messages with send("HEAD", 4) and send("BODY...", 100). The server may see them as one recv of 104 bytes, or three recvs of 50, 50 and 4 bytes. Never assume the boundaries; a length prefix such as "4 bytes giving the length, then the bytes" lets the reader loop until it has exactly the number it needs.

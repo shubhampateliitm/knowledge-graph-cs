@@ -41,6 +41,14 @@ diagram:
   | block   |  | block   |  | block   |   compaction merges blocks;
   | t0..t2h |  | t2h..4h |  | t4h..6h |   retention deletes whole blocks
   +---------+  +---------+  +---------+
+flow:
+  Scraper [worker: scrape or write] -> Series index [search: inverted index] : hash(labels) -> series id | The label set is hashed to a series ID. A new series gets a new entry in the index.
+  Scraper -> WAL [log: on disk] : append sample | A write goes first to a write-ahead log, so recent data survives a crash.
+  Scraper -> Head block [db: open chunk per series] : timestamp + value | The head block holds recent points in memory, one open chunk for each series.
+  Head block ~> Blocks [store: 2 h blocks] : every about 2 h | The head is written out as an immutable block with its own index and a minimum and maximum time.
+  Query [client: PromQL] -> Series index : svc="cart" code=~"5.." | Sorted lists of series IDs for each label pair are intersected and merged. The result here is 9 12 40.
+  Query -> Blocks : chunks of series 9 12 40 | Only blocks whose time range overlaps the query are opened.
+  * Blocks: oldest block deleted | Retention is almost free. Data older than the limit goes by deleting whole block directories, with no row-by-row delete.
 example: Take one series: cpu_seconds_total{host="a"}, scraped every 15 seconds. The timestamps (in seconds) are 1000, 1015, 1030, 1045, 1061, 1076. The gaps are 15, 15, 15, 16, 15. The deltas-of-delta are 0, 0, +1, −1. So after the first timestamp (64 bits) and the first gap (14 bits in Gorilla), the next points cost 1 bit, 1 bit, about 9 bits (control bits plus a 7-bit value) and about 9 bits. Compare this with 64 bits per timestamp in raw form. In a stable system, nearly all points cost 1 bit.
 Now the values. A counter moves like 100.0, 100.0, 100.0, 103.0, 103.0. The XOR with the previous value is zero for points 2, 3 and 5, so those points cost one bit each. Point 4 (103.0 against 100.0) gives a non-zero XOR whose meaningful bits sit in a narrow window. It costs the 2 control bits, a 5-bit leading-zero count, a 6-bit length and a few meaningful bits, about 20 to 30 bits. If the next change has the same window, it reuses the window and costs only the control bits and the meaningful bits. Real, noisy float values (a latency with many decimals) compress worse: their XOR has many meaningful bits, and the cost approaches 40 to 60 bits per point. Counters and gauges that change in steps compress best.
 Now sizing. Suppose a Kubernetes platform exposes 50 series per pod and runs 4,000 pods, so 200,000 series, plus 300,000 series from nodes and services: 500,000 active series. With a 15 second scrape, that is 500,000 × 5,760 = 2.88 billion points per day. At 1.5 bytes per point the daily size is about 4.3 GB; with 15 days of retention, about 65 GB on disk. In the head block, 500,000 series at roughly 3 to 6 KB each is 1.5 to 3 GB of memory. Now add one careless label: a request_id on a metric that has 20 other series per pod. If each pod serves 100 requests per scrape window with distinct ids, you create 4,000 × 20 × 100 = 8 million new series per 15 seconds. The index and head memory explode within minutes, even though each series holds only a point or two. This is why cardinality, not volume, is the main limit, and why most TSDBs offer a series limit per tenant or per scrape.
@@ -199,6 +207,15 @@ diagram:
                  +----------+            | doc svc  |
                                          +----------+
   reconnect: client sends last_seq=980 -> server replays #981..now
+flow:
+  App [client: WebSocket] -> Gateway [gateway: 100k sockets] : connect + token | The gateway authenticates the client and holds the socket with an event loop. One machine can hold 100,000 or more connections.
+  Gateway -> Registry [cache: Redis] : register U on G2 | The registry keeps "user U is on gateway G2" with a time-to-live that heartbeats renew.
+  Gateway -> Pub/sub broker [topic: room:42] : subscribe room:42 | Each gateway subscribes to the rooms and users it holds, so the broker knows where to send events.
+  Chat service [svc: room owner] -> Pub/sub broker : publish room:42 msg 981 | The service gives each message in a channel a growing sequence number and publishes it to the room topic.
+  Pub/sub broker -> Gateway : msg 981 | Every gateway with at least one member of the room receives the message.
+  Gateway -> App : msg 981 | The gateway writes the message to the sockets of the room members.
+  App -x> Gateway : connection drops | Mobile and load balancer connections drop all the time. The client remembers the last number it saw.
+  App -> Gateway : last_seq=980 | On reconnect the client sends 980. The server replays 981 up to now from a short buffer or log.
 example: A chat product has 5 million users online at peak. Each gateway can hold 100,000 connections, so you need at least 50 gateways; with 40% headroom for failure and deploys, 70.
 Memory: at 30 KB per connection, 100,000 connections use 3 GB per gateway, which fits a normal 8 to 16 GB machine. Heartbeats: with a ping every 30 seconds, 5 million connections send about 167,000 pings per second across the fleet, about 2,400 per gateway, trivial for an event loop. Registry traffic: each heartbeat also renews the registry entry. If you renew every 30 seconds, Redis sees about 167,000 writes per second; sharding the registry over 8 nodes gives about 21,000 per node. Batching renewals (one write per gateway for many users) cuts this a lot.
 Fan-out: a room has 2,000 members, and 500 are online. A message arrives at a rate of 5 per second. With fan-out on write via topics, the broker sends each message to the gateways that hold at least one of the 500 online members, say 30 gateways, and each gateway writes to its own sockets. That is 30 broker deliveries and 500 socket writes per message, so 2,500 socket writes per second for this room. Now a live-event room with 1 million online viewers and 20 messages per second would need 20 million writes per second. The system instead batches to one frame per second with up to 20 messages (1 million writes per second) and shows a sample of messages, or drops it to a few messages per second.
@@ -386,6 +403,14 @@ diagram:
                                  | z-test, CI        |
                                  +-------------------+
                                  -> how many extra conversions
+flow:
+  Impressions [store: ID ts campaign] -> Identity graph [svc: IDs to household] : cookie device IP | Each event carries some identifier. The graph links the identifiers to a person or household with a confidence.
+  + Conversions [store: ID ts value] -> Identity graph : same identifiers
+  Conversions -x> Identity graph : no match found | If only 40% of conversions can be linked, the rest are invisible and the result is biased toward people you can match.
+  Identity graph -> Join job [worker: 14-day interval join] : household IDs | For each conversion, find exposures with the same ID between conversion time minus 14 days and conversion time.
+  Join job -> Credit rule [model: last linear decay] : exposures per conversion | The rule splits each conversion's value. Last touch gives 100% to the latest exposure; linear gives 1/n to each touch.
+  Join job -> Holdout test [worker: 10% random holdout] : exposed vs holdout | Credit rules measure correlation, not cause. A random holdout gives a control group that is alike in all but the ad.
+  * Holdout test: extra conversions | Compare the conversion rate of test and control with a z-test and a confidence interval. The gap is the effect of the ad.
 example: A retailer runs a connected-TV campaign for 4 weeks. Spend is 200,000 dollars. 1,000,000 households are in the test group and 100,000 in a random holdout.
 Attribution. The join finds 16,000 conversions among test households that had at least one exposure in the 14 days before the purchase. Each is worth 60 dollars of revenue. Attributed revenue is 16,000 × 60 = 960,000 dollars. The attributed ROAS is 960,000 / 200,000 = 4.8. This looks excellent.
 Incrementality. In the holdout, 1.8% of households purchased in the same four weeks, which is 1,800 conversions among 100,000. In the test group the overall rate is 2.0%: 20,000 conversions among 1,000,000 households. Attribution credited 16,000 conversions, but the right comparison uses all test households: 20,000 purchases against the 18,000 that the control rate predicts (1.8% × 1,000,000). Incremental conversions: 2,000, an eighth of what attribution claimed. Incremental revenue: 2,000 × 60 = 120,000 dollars. iROAS = 120,000 / 200,000 = 0.6. The campaign lost money on direct sales, though attribution said 4.8. Lift is (2.0 − 1.8) / 1.8 = 11%.
@@ -884,6 +909,12 @@ diagram:
      part 2    ---+--> 32 parallel connections --> Complete
      ...         /                                 (atomic publish)
      part 1000 -/
+flow:
+  Client [client: signed HTTP] -> Front end [gateway: auth throttle route] : PUT logs/0043.json | The front end checks the signature and permissions, throttles abusive callers and routes the request.
+  Front end -> Data placement [store: RS(10 4) erasure code] : 10 data + 4 parity | An object is cut into 14 fragments on 14 different disks. Any 10 rebuild it, so up to 4 disks can fail.
+  Front end -> Key index [db: sorted by key] : size etag fragment map | The index record holds size, checksum, version and where the fragments are. The index is partitioned and replicated.
+  Client ~> Front end : multipart 1000 parts | A 100 GB upload goes as many parts over 32 parallel connections. Complete publishes the object in one atomic step.
+  Front end -x> Client : 412 Precondition Failed | A second writer used If-None-Match: * on the same key. The check is atomic in the index, so it loses and picks 0044.
 example: Upload a 100 GB file, then run a conditional commit.
 Multipart. Choose a part size of 100 MB, giving 1,000 parts (under the 10,000 limit). With 32 parallel connections, each sustaining about 80 MB per second, the aggregate is about 2.5 GB per second, and the upload takes 100 / 2.5 = 40 seconds on a fast enough network (a single connection would need 100,000 / 80 = 1,250 seconds, about 21 minutes). Requests: 1,000 part uploads plus initiate and complete, at about 0.005 US dollars per 1,000 PUT requests, so about 0.005 dollars. Storage: 100 GB at about 0.023 dollars per GB-month is 2.30 dollars a month. If the upload dies after 600 parts, the 60 GB of parts stay hidden but billed; a lifecycle rule "abort incomplete multipart uploads after 7 days" removes them.
 Reading. A query needs two columns out of a 500 MB Parquet file. It issues a ranged GET for the last 64 KB (the footer, which lists where column chunks are), then two ranged GETs of, say, 20 MB each. It transfers 40 MB instead of 500 MB, 12 times less, and each request takes tens of milliseconds to the first byte. This is why Parquet's layout and ranged reads matter on object stores, and why many small files are slow: 100,000 files of 1 MB cost 100,000 requests, each with that fixed latency.

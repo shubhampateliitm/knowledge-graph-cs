@@ -825,6 +825,13 @@ diagram:
   rule at storage (atomic with the write):
     if token < max_token: reject
     else: max_token = token; apply write
+flow:
+  C1 [client: GC pause] -> Lock service [svc: lease 30 s] : acquire lock | The lock service grants the lock with a lease of 30 seconds and a fencing token 33.
+  * C1: paused 40 s (GC) | C1 pauses for 40 seconds. Its lease expires after 30 seconds, but C1 does not know this.
+  C2 [client: second holder] -> Lock service : acquire lock | The lease has expired, so the lock service grants the lock to C2 with a higher token 34.
+  C2 -> Storage [db: max_token] : write, token 34 | Storage accepts the write and saves 34 as the highest token it has seen.
+  * Storage: max_token = 34 | The storage remembers the highest token. It checks the token and applies the write in one atomic step.
+  C1 -x> Storage : write, token 33 | C1 wakes up and writes late. Token 33 is lower than 34, so the storage rejects it and C2's data stays safe.
 example: Two workers share a job that rewrites a configuration file in an object store. The lock service is etcd, and each lock acquisition returns the key's revision as the token. Worker A acquires the lock and gets revision 33. Its lease is 30 seconds. A starts to read the file, then a 40-second JVM garbage-collection pause hits it. At t = 30 s the lease expires. Worker B acquires the lock and gets revision 34. B writes the new file at t = 35 s, sending token 34. The storage layer (a small service in front of the object store) stores the file together with the number 34.
 At t = 40 s, A wakes up. It does not know it lost the lock, and it sends its write with token 33. The storage compares 33 with its stored 34. Since 33 < 34, it rejects the request with an error. A sees the error, re-reads the lock state, finds it no longer holds the lock, and stops. The file contains B's version, as it should. Without the check, the A write would have landed after B's and replaced it with an older computation.
 Now see the cost of a missing atomic check. Suppose the storage first reads max_token, then compares, then writes in separate steps. A's write and B's write arrive within the same millisecond. Both read max_token = 33 (from A's earlier request), both pass the comparison and both write; the last one wins, which may be A. The check and update of max_token and the data write must be one atomic operation, such as a conditional put or a transaction.

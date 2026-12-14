@@ -72,6 +72,15 @@ diagram:
   checkpoint 5 in S3:
      source offsets {p0: 812, p1: 790, p2: 803}
      + only the SST files created since checkpoint 4
+flow:
+  Kafka topic [topic: partitions p0 to p2] -> Source tasks [worker: one per partition] : records | Each source task reads one Kafka partition and passes records on.
+  Source tasks -> Window tasks [worker: keyed state in RocksDB] : keyBy campaign | Keys are hashed into key groups, so each key lives in exactly one window task.
+  Window tasks -> Sink [topic: Kafka transactions] : results in open txn | The sink writes results inside a Kafka transaction that stays open until a checkpoint completes.
+  JobManager [svc: coordinator] -> Source tasks : checkpoint barrier B5 | The JobManager injects a barrier. It flows with the records and divides them into before and after.
+  Window tasks -> Checkpoint store [store: S3] : snapshot state | B5 arrived on all inputs, so the task snapshots state asynchronously. Only new SST files are uploaded.
+  Window tasks -> JobManager : ack B5 | When every task has acked B5, checkpoint 5 is complete.
+  JobManager -> Sink : commit txn, checkpoint 5 | The sink commits its Kafka transaction, so results become visible only for completed checkpoints.
+  * Source tasks: replay after failure | Records after the last completed checkpoint are processed again. The effect on state and on the sink is exactly-once.
 mistakes: People often think "exactly-once" means every record is processed exactly one time. In fact records after the last completed checkpoint are processed again after a failure. What is exactly-once is the effect on Flink's state and on transactional sinks. A call to an external API inside a map function can still happen twice, so such side effects must be idempotent.
 People often think a checkpoint and a savepoint are interchangeable. In fact checkpoints belong to Flink: they can be incremental, they use the backend's own format, and Flink deletes old ones automatically. Savepoints belong to you, survive until you delete them and can be restored into a different state backend. Both restore only if stateful operators keep stable IDs, so set uid() on every stateful operator before the first deployment.
 People often think parallelism can be raised freely later. In fact keyed state can be spread only over the key groups that exist, so parallelism can never exceed the maximum parallelism, and maximum parallelism cannot change without losing keyed state. A Kafka source also cannot use more subtasks than the topic has partitions; extra subtasks sit idle.
@@ -116,6 +125,13 @@ diagram:
 
   executors = JVMs in YARN containers or Kubernetes pods
   lost partition -> rerun only the tasks that produced it (lineage)
+flow:
+  Query code [client: SQL or DataFrame] -> Driver [svc: Catalyst and scheduler] : query | Catalyst makes the physical plan. The driver cuts it into stages at every shuffle.
+  Driver -> Map tasks [worker: scan filter partial agg] : stage 1 tasks | One task per partition runs on a free executor core. The driver waits briefly for a core near the data.
+  Map tasks -> Shuffle files [store: local disk by key] : blocks 0 to R-1 | Each map task writes its output to local disk, split by key for every reducer.
+  Driver -> Reduce tasks [worker: final aggregate] : stage 2 tasks | A stage starts only when the stages it depends on have finished.
+  Reduce tasks -> Shuffle files : fetch from every map | Each reducer fetches its part from every map task. That makes M times R blocks.
+  Map tasks -x> Shuffle files : executor lost | The files of a lost executor are gone. Lineage tells Spark to rerun only the tasks that made them.
 mistakes: People often think calling a transformation runs it. In fact transformations only build a plan; nothing runs until an action such as count, collect or write. Errors in a transformation appear only at the action. If a program calls count() and then write() on the same DataFrame, Spark runs the whole plan twice unless the data is cached.
 People often think cache() always makes a job faster. In fact caching is also lazy, it uses executor memory that joins and sorts would otherwise use, and it can spill to disk. For a dataset used once it only adds work. It pays off only when the same expensive intermediate result is read several times, and it should be released with unpersist() afterwards.
 People often think repartition(n) and coalesce(n) are the same. In fact repartition does a full shuffle and produces evenly sized partitions. coalesce only merges existing partitions without a shuffle, so Spark may run the preceding work with fewer tasks too. coalesce(1) before a write can turn the last stage of a large job into one task on one core.
@@ -161,6 +177,15 @@ diagram:
   +---------------------------------------------------------------+
   | viewing.prod.events -> _delta_log/*.json + part-*.parquet     |
   +---------------------------------------------------------------+
+flow:
+  Data team [user: runs jobs and SQL] -> Control plane [svc: UI notebooks jobs] : run job | The control plane is run by Databricks. It holds the UI, the notebooks and the job scheduler.
+  Control plane -> Classic compute [worker: VMs in your VPC] : launch VMs | Classic compute runs in the customer cloud through a cross-account role. A new cluster needs several minutes.
+  Control plane -> Serverless compute [worker: Databricks account] : start from warm pool | Serverless machines are already running in a pool, so a job starts in seconds.
+  Classic compute -> Unity Catalog [svc: grants and lineage] : which table? | The engine asks Unity Catalog before it reads a table. The service checks the grants of the user.
+  Unity Catalog -> Classic compute : short-lived credentials | If the grants pass, compute gets temporary credentials limited to that table's storage path.
+  Classic compute -> Object storage [store: Delta and Parquet] : read with temp creds | Data stays in the customer's own bucket in open Delta format.
+  Serverless compute -> Object storage : read and write | Serverless compute reads the same tables in the same way.
+  Unity Catalog -x> Serverless compute : no grant, no credentials | A user without privileges gets no credentials, so the compute cannot read that table.
 mistakes: People often think Databricks keeps their data inside its own database. In fact, in a typical deployment, tables are Delta files in the customer's own bucket or storage account, and Unity Catalog stores only names, permissions and metadata. This is why other engines can read the same tables, and also why storage costs appear on the cloud bill, not the Databricks bill.
 People often think Photon speeds up every job. In fact Photon runs only the operators it supports. Python UDFs, RDD code and some expressions stay in the JVM engine, and every switch between the two engines converts columns to rows. Photon compute also costs more DBUs per hour. A job dominated by Python UDFs or by waiting on storage can cost more with Photon and run no faster.
 People often think a SQL warehouse is a separate database engine. In fact it runs the same Spark and Photon engine as clusters, with settings, caching and autoscaling designed for many concurrent SQL queries. The same table layout problems (small files, missing clustering, skew) slow it down in exactly the same way.
@@ -208,6 +233,13 @@ diagram:
 
   writer: wrote new data files, based on v42 -> put-if-absent 43.json
           created = committed;  exists = check conflicts, then retry
+flow:
+  Writer [worker: Spark writer] -> Data files [store: Parquet in S3] : write part-1250 | The writer, based on version 42, first writes new Parquet data files. Existing data files are never edited.
+  Writer -> Delta log [store: _delta_log in S3] : put-if-absent 43.json | The writer tries to create the next log file. If the create works, the commit is done.
+  Writer -x> Delta log : 43.json exists | Another writer took number 43 first. The writer checks for conflicts, then retries with the next number or fails.
+  Reader [client: query engine] -> Delta log : read _last_checkpoint | A small file names the newest checkpoint, here version 40. The reader avoids a slow directory listing.
+  Reader -> Delta log : load 40, apply 41 and 42 | The reader loads the checkpoint, then lists and applies only the log files after it. The result is the active files at version 42.
+  Reader -> Data files : read active files | Reader skips files whose min and max values cannot match the filter, and reads the rest.
 mistakes: People often think a Delta table can be read like any folder of Parquet files. In fact the folder also holds files that were removed by later commits and files from failed writes that were never committed. A plain Parquet reader pointed at the path reads all of them and returns duplicates and deleted rows. Only the log says which files belong to a version.
 People often think DELETE removes the data from storage. In fact it only writes a remove action, or a deletion vector, and the old Parquet files with the deleted rows stay readable through time travel. For a privacy deletion you need the DELETE, then a rewrite of the affected files (OPTIMIZE, or REORG TABLE ... APPLY (PURGE) when deletion vectors are used), then VACUUM after the retention period has passed.
 People often think time travel is a backup. In fact it lasts only while the old files and log entries are kept: by default VACUUM may delete unreferenced files older than 7 days, and log entries are kept for 30 days. It also lives in the same bucket as the table, so a deleted bucket or a wrong VACUUM removes it too. Real backups need a deep clone, bucket versioning or replication to another location.
@@ -251,6 +283,15 @@ diagram:
         +-- scatter ---+-----------------------| prune by    |
         +-- partial aggregates --------------->| time, part. |-> result
                                                +-------------+
+flow:
+  Kafka [stream: ads 32 partitions] -> Server A [svc: CONSUMING p0 seg 9] : p0 records | A server consumes its Kafka partition into the CONSUMING segment 9, and keeps older segments ONLINE.
+  Server A ~> Deep store [store: S3] : sealed segments | Sealed segments are copied to the deep store in the background.
+  Controller [svc: Controller + Helix] -> Server A : ideal state | The controller keeps the ideal state and the external view in ZooKeeper. Servers act to make the view match the ideal state.
+  Controller -> Broker [svc: routes queries] : routing table | Brokers build their routing tables from the external view, so a query goes only to a copy that is really loaded.
+  Client [client: SQL] -> Broker : SQL query | The broker prunes segments by time and partition.
+  Broker -> Server A : scatter | The broker sends the query to the servers that hold the relevant segments.
+  Server A -> Broker : partial aggregates | Each server returns a partial result. The broker merges them.
+  Broker -> Client : result | The client gets one merged result.
 mistakes: People often think Pinot is fast because all its data sits in memory. In fact servers memory-map segment files from local disk, and the operating system's page cache keeps the hot parts in memory. The speed comes from reading very little: pruning segments, using indexes and reading compact dictionary IDs. A table much larger than RAM still serves fast queries if each query touches a small part of it.
 People often think a table can be sorted on several columns. In fact each segment has one physical sort order, so only one column gets the sorted index. Choose the filter that appears in almost every query, such as tenant or advertiser ID, and use inverted or range indexes for the others.
 People often think upserts turn Pinot into a key–value store. In fact an upsert table still answers queries by scanning segments, now filtered by valid-row bitmaps; it does not offer constant-time lookups by key. Upserts also need the stream partitioned by primary key and memory on each server for every key it owns.

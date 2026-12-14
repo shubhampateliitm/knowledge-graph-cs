@@ -38,6 +38,15 @@ diagram:
 
   lost task?  re-run it from its inputs (lineage)
   slow task?  run a backup copy, keep the first to finish
+flow:
+  Scheduler [svc: DAG of stages] -> Map tasks [worker: read filter partial agg] : stage 1, ~32,000 tasks | Narrow steps run chained inside one task. A 4 TB input becomes about 32,000 partitions.
+  Object storage [store: 128 MB partitions] -> Map tasks : read one partition each | Each task reads one partition, usually about 128 MB, and aggregates it partly before any shuffle.
+  Map tasks -> Reduce tasks [worker: final aggregate or join] : shuffle hash(key) mod R | Each map task writes R buckets to local disk. Each reduce task fetches its bucket from every map task.
+  Scheduler -> Reduce tasks : stage 2 after stage 1 | A stage starts only when its parent stages have finished.
+  Scheduler ~> Map tasks : backup copy of slow task | A slow task holds up the whole stage, so a backup copy runs and the first to finish wins.
+  Map tasks -x> Scheduler : task lost | If a task is lost, the scheduler re-runs only that task from its inputs, using lineage.
+  Reduce tasks -> Table [lake: Delta or Iceberg] : temp files, one commit | Only one attempt per task is committed, and the output is published in one atomic step.
+  * Table: version N+1 | Running the job twice for the same partition leaves the same table, so the job is idempotent.
 example: A nightly job builds impressions per campaign, device type and hour for one day. The input is 4 TB of Parquet, about 4,194,000 MB. With 128 MB partitions, stage 1 has 4,194,000 / 128 ≈ 32,768 tasks. The cluster has 100 executors with 8 cores, so 800 slots, and the stage needs 32,768 / 800 ≈ 41 waves. At about 20 seconds per task (read, decompress, filter, partially aggregate), stage 1 takes 41 × 20 = 820 seconds, roughly 14 minutes.
 Partial aggregation shrinks the shuffle to about 40 GB, or 400 MB per executor, which takes seconds on a 10 Gbit/s network (about 1.25 GB/s). Stage 2 merges partial counts in 400 tasks and broadcasts a 20 MB campaign table; it takes about a minute.
 Add the serial parts: 2 minutes to list files and plan, 1 minute to commit. The job takes about 2 + 14 + 1 + 1 = 18 minutes. Doubling the cluster halves only the parallel 15 minutes: 2 + 7.5 + 1 = 10.5 minutes, a speed-up of 18 / 10.5 ≈ 1.7, not 2. The serial fraction is 3 / 18 ≈ 17%, so by Amdahl's law no cluster can make this job more than about 6 times faster.
@@ -115,6 +124,14 @@ diagram:
    [final agg 1]       [final agg 2]  ...  [final agg 50] fragment 2
          \                   |                   /
           +------- gather to coordinator -------+
+flow:
+  Client [client: SQL text] -> Coordinator [svc: parse and optimize] : SQL query | The coordinator parses the SQL, binds names, and chooses a plan with the lowest estimated cost.
+  * Coordinator: plan cut in fragments | Exchange operators cut the plan into fragments. The coordinator assigns input splits to workers.
+  Coordinator -> Scan worker 1 [worker: scan filter partial agg], Scan worker 2 [worker: scan filter partial agg] : assign splits | Each worker scans its splits, filters, joins with the small table and computes partial aggregates.
+  Scan worker 1, Scan worker 2 -> Final agg 1 [worker: merge partial rows], Final agg 2 [worker: merge partial rows] : repartition by group key | Equal keys hash to the same worker, so every match meets somewhere and none is missed.
+  Final agg 1, Final agg 2 -> Coordinator : gather final rows | Each final aggregate merges the partial rows. The coordinator collects the result.
+  Coordinator -> Client : result rows | The client receives the result of the query.
+  Scan worker 2 -x> Coordinator : worker fails | In Trino a worker failure fails the whole query, unless fault-tolerant mode spools exchange data.
 example: An analyst runs: total cost per advertiser for the last 7 days, only for devices in India. Tables: impressions (one year, 200 TB, partitioned by date, 40 columns), campaigns (50 MB), devices (2 billion rows, 200 GB). The cluster has 50 workers; each scans about 1 GB/s and has a 10 Gbit/s link (about 1.25 GB/s).
 Pushdown first. Partition pruning keeps 7 of 365 days: 200 TB × 7 / 365 ≈ 3.8 TB. The query needs 4 of 40 columns (campaign_id, device_id, cost, date), roughly 10% of the bytes, so the scan reads about 385 GB. At 50 GB/s for the whole cluster, that is about 8 seconds. Without pushdown, reading 200 TB would take more than an hour.
 Join with campaigns. Broadcasting it moves 50 workers × 50 MB = 2.5 GB. Repartitioning would move 385 GB of impressions. Broadcast is the obvious choice.

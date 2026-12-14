@@ -41,6 +41,16 @@ diagram:
                       [HTTPS] <- you set the policy; 3,600 s at most
 
   failed after retries ---> subscription DLQ (SQS, same account, Region)
+flow:
+  Order service [svc: publisher] -> SNS topic [topic: orders] : Publish body + attributes | The order service publishes one message with attributes event, region and amount.
+  * SNS topic: stored in several AZs | SNS stores the message in several Availability Zones before it answers the publisher.
+  SNS topic -> Analytics [queue: SQS no filter] : every message | The analytics queue has no filter policy, so it gets every message.
+  SNS topic -> Shipping [queue: SQS with filter] : order_created in eu-* | The shipping filter matches only new orders in EU Regions; other messages are not sent to it.
+  SNS topic -> Fraud check [worker: Lambda] : amount >= 500 | A numeric filter sends only large orders to the fraud function, as an asynchronous invoke.
+  SNS topic -> Partner webhook [ext: HTTPS endpoint] : POST | For HTTPS you set the delivery policy yourself; the retry time is at most 3,600 seconds.
+  SNS topic -> Phone [phone: email SMS push] : push | Email, SMS and mobile push use a fixed policy: 50 tries over about 6 hours.
+  SNS topic -x> Partner webhook : POST (5xx) | The endpoint keeps failing. AWS-managed endpoints like SQS get 100,015 tries over about 23 days.
+  SNS topic -> Subscription DLQ [queue: SQS same Region] : failed message | When retries run out, the subscription's redrive policy sends the message to its DLQ instead of dropping it.
 example: A shop publishes 20 million order events per month to the topic `orders`. Each event is about 2 KB. It carries attributes `event` (String), `region` (String) and `amount` (Number). Three consumers subscribe. The analytics queue has no filter and gets everything. The shipping queue has this policy:
 ```json
 {

@@ -272,6 +272,13 @@ diagram:
     end of task -> merge runs -> data file + index (offsets)
 
    M=10,000 maps, R=2,000 reducers  ->  20,000,000 blocks to fetch
+flow:
+  Map task [worker: on executor] -> Local disk [store: data + index file] : spill sorted run | Each record gets partition id hash(key) mod R. A full buffer is sorted by partition and spilled to disk.
+  Map task -> Local disk : merge to data + index | At the end of the task the runs merge into one data file in partition order, plus an index file of byte offsets.
+  Reduce task [worker: on executor] -> Scheduler [svc: driver] : where are my blocks? | Each reduce task asks the scheduler where the map outputs for its partition live.
+  Reduce task -> Local disk : fetch block p3 | Each reducer fetches its block from every map output. With M=10,000 maps and R=2,000 reducers that is 20,000,000 blocks.
+  Reduce task -x> Local disk : fetch failure | If a machine dies, its map outputs are lost and the reducer gets a fetch failure.
+  Scheduler -> Map task : re-run lost map tasks | The scheduler runs the lost map tasks again. This can cascade if those tasks needed earlier lost shuffles.
 example: A job aggregates 1 TB of compressed shuffle data. Suppose it has M = 10,000 map tasks and R partitions. Spark SQL's default is 200 partitions (spark.sql.shuffle.partitions).
 With R = 200, each reducer gets 1 TB / 200 = 5 GB. That does not fit in the memory of a typical task (a few GB per core), so every reducer spills heavily, the stage is slow, and tasks may fail with out-of-memory errors. The number of blocks is 10,000 × 200 = 2 million, each averaging 500 KB.
 With R = 10,000, each reducer gets 100 MB, which fits in memory. The blocks are now 10,000 × 10,000 = 100 million, each averaging 10 KB. Each reducer must make 10,000 fetches for 100 MB of data. At roughly a millisecond per request that is about 10 seconds of per-request overhead per reducer before the data time, and the map-side index files must serve 100 million small reads.
@@ -513,6 +520,14 @@ diagram:
                                               | theta-  gives |-> target
                                               | r + g*max Q'  |
                                               +---------------+
+flow:
+  Agent [svc: epsilon-greedy] -> Game [ext: environment] : action a | The agent takes the best action by Q-value, or a random one with probability eps. Eps falls from 1.0 to 0.1.
+  Game -> Agent : reward r + next frame | The game returns the reward and the next frame. Rewards are clipped to the range -1 to 1.
+  Agent -> Replay buffer [cache: last 1M steps] : (s a r s' done) | The agent stores each transition. The buffer keeps the last million steps.
+  Replay buffer -> Q-network [model: theta] : random batch of 32 | Random batches are closer to independent, and each experience is used many times.
+  Target network [model: theta minus] -> Q-network : target r + g max Q' | The target is a constant label, so the network does not chase its own tail.
+  * Q-network: one gradient step | The loss is the squared TD error on the actions that were taken. Learning starts after 50,000 frames in the buffer.
+  Q-network -> Target network : copy theta | Every 10,000 steps the target network gets a copy of theta. Between copies it stays fixed.
 example: A corridor has four cells in a row: s0, s1, s2 and a goal cell. The agent can move left or right. Reaching the goal gives reward 1 and ends the episode; all other steps give 0. Use γ = 0.9 and α = 0.5, with all Q-values starting at 0. Only the "right" action matters for this example.
 Episode 1 starts at s2 and moves right into the goal: r = 1, the episode ends, so the target is 1. Q(s2, right) = 0 + 0.5 × (1 − 0) = 0.5.
 Episode 2 starts at s1 and moves right to s2 with r = 0. The target is 0 + 0.9 × max Q(s2, ·) = 0.9 × 0.5 = 0.45. Q(s1, right) = 0 + 0.5 × (0.45 − 0) = 0.225. Then from s2 the agent moves right again: Q(s2, right) = 0.5 + 0.5 × (1 − 0.5) = 0.75.

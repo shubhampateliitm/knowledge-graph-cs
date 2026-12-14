@@ -133,6 +133,14 @@ diagram:
   BACKWARD   delete field, add field+default   consumers
   FORWARD    add field, delete field+default   producers
   FULL       add/delete field with default     any order
+flow:
+  Producer [client: serializer] -> Schema registry [svc: HTTP service] : POST orders-value schema | The serializer sends the schema text under the subject orders-value before it sends any message.
+  Schema registry -> Schemas topic [log: _schemas compacted] : write schema | If the schema is compatible, the registry gives it a global ID and writes it to the single-partition _schemas log.
+  + Schema registry -> Producer : ID = 17
+  Producer -> Orders topic [topic: orders] : [00][ID 17][Avro bytes] | The message carries only a magic byte and the ID, so the schema text is not repeated in every message.
+  Orders topic -> Consumer [worker: reader] : read ID 17 | The consumer reads the ID from the first bytes of the message.
+  Consumer -> Schema registry : GET /schemas/ids/17 | The consumer asks for the schema text once and caches it forever. Then it decodes with the writer schema.
+  Schema registry -x> Producer : 409 incompatible | A schema that breaks the compatibility mode gets HTTP 409 with a message, and nothing is written to _schemas.
 example: Take a topic orders with subject orders-value and compatibility BACKWARD. Version 1 is a record with two fields, id (long) and amount (double). The producer registers it, and the registry returns schema ID 1. Every message now begins with the five bytes 00 00 00 00 01.
 The team wants to record the currency. Version 2 adds currency (string) with default "USD". The producer registers it. The registry checks that a reader with schema 2 can read data written with schema 1: the field currency is missing in the old data, and it has a default, so the check passes. Version 2 gets schema ID 2, and new messages start with 00 00 00 00 02. Old messages in the topic, which start with ID 1, are still readable by new consumers, which fetch schema 1 from the registry and resolve it against schema 2, filling currency with "USD".
 A developer then proposes version 3 that adds region (string) with no default. The registry compares version 3 as reader with version 2 as writer. Old data has no region, the reader needs a value, and no default exists, so the check fails. The registry returns HTTP 409 and the message "Schema being registered is incompatible with an earlier schema". The change never reaches production. The developer fixes it by adding a default of "unknown", and registration succeeds as version 3 with ID 3.

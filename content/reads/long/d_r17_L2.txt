@@ -124,6 +124,13 @@ diagram:
    T1 create order -> T2 charge card -> T3 reserve stock (FAILS)
                           ^                    |
                           +- C2 refund <-------+-- then C1 cancel order
+flow:
+  Service A [svc: orders] -> Orders DB [db: orders + outbox table] : BEGIN update + insert | One local transaction updates the order and inserts a row in the outbox table. It commits or fails as a whole.
+  Orders DB -> Write-ahead log [log: WAL or binlog] : commit order | Every commit goes to an ordered, durable log. This is the single source of the change order.
+  Write-ahead log -> CDC relay [worker: keeps its position] : changes | The relay reads the log from its saved position. After a restart it continues from there.
+  CDC relay -> Kafka topic [topic: orders events] : publish event | The relay publishes each outbox row to the broker. Delivery is at least once, so duplicates are possible.
+  Kafka topic -> Inventory [svc: idempotent consumer] : event | Each consumer handles a duplicate event safely.
+  Kafka topic -> Billing [svc: idempotent consumer] : event | Billing also reads the event. In a saga, a failed step runs compensations such as a refund and cancel order.
 example: An order service handles 500 orders per second. Each order writes one row to `orders` and one to `outbox` in one transaction. Take order 9001. The service commits at time t. CDC reads the commit from the PostgreSQL WAL within about 50 ms and writes an `OrderPlaced` message, keyed by `order-9001`, to the Kafka topic. The payment service consumes it.
 Now a crash. The relay publishes the message for order 9001, then its machine dies before it records the new log position. After restart, it resumes from the last saved position and publishes order 9001 again. The payment service receives the same `event_id` twice. Its inbox table has a unique index on `event_id`. In one transaction it tries to insert the id; the second insert fails on the unique key, so the charge is skipped. The customer is charged once. Without the inbox the card would be charged twice, so at-least-once delivery requires an idempotent consumer.
 Now the saga. Step 1: orders creates order 9001 in state PENDING. Step 2: payment charges 40 dollars and emits `PaymentCompleted`. Step 3: inventory finds that the item is out of stock and emits `StockRejected`. The orchestrator now runs compensations in reverse. It sends `RefundPayment` (idempotent, keyed by the payment id) and then sets the order to CANCELLED. During the few hundred milliseconds between step 2 and the refund, the customer's bank shows a pending charge, an intermediate state that a database transaction would never expose. The business accepts that, and the UI shows "processing" for the order.
@@ -385,6 +392,15 @@ diagram:
 
    Real time: 1 s    Simulated time: minutes to hours
    Same seed + same code = identical run, every time.
+flow:
+  Seed [note: seed 4182] -> PRNG [svc: controls everything] : seed | One seed decides all choices below. The same seed and the same code give an identical run every time.
+  PRNG -> Workload [worker: random reads writes txns] : random operations | The workload sends random reads, writes and transactions.
+  PRNG -> Fault injector [worker: kill partition slow disk] : random faults | The injector kills nodes, cuts the network and slows disks at random moments.
+  Workload -> Database code [svc: real code in ONE thread] : operations | The real database code runs N nodes in one thread. All its I/O goes to the simulator.
+  Fault injector -> Simulator [svc: network disk and clock] : faults | The simulated network, disk and clock run much faster than real time: 1 second real is minutes to hours simulated.
+  Database code -> Simulator : all I/O | Because time and I/O are simulated, every run can be repeated exactly.
+  Database code -> Invariant checker [worker: no lost writes] : results | The checker tests that no writes are lost, runs are serializable and replicas converge.
+  * Invariant checker: fail: save seed 4182 | On a failure the seed is saved. You replay it to see the same bug again. On a pass the next seed runs.
 example: A team builds a three-node replicated log. Invariant: once a client gets "committed" for an entry, every later leader must contain that entry. They run seeds in parallel on 1,000 cores. Each core does about 10 simulated runs per second, so the cluster does 10,000 runs per second.
 Seed 77192 fails at simulated time 9.1 s. The saved trace says: at 3.2 s the workload writes entry 42 to leader n1; n1 sends it to n2 and n3; n2 acknowledges at 3.25 s and n1 reports "committed" to the client (a majority of two). At 3.3 s the injector kills n1. At 3.31 s it clogs the link from n2 to n3 for 5 seconds, so n3 never gets entry 42 in that window. At 3.4 s n3 times out and wins an election in term 2, because n2 votes for it. A bug in the vote check compares only the term numbers and not the log length, so n2 grants the vote although n3's log is shorter. At 4 s the new leader accepts a new entry as position 42 and overwrites the committed one. The checker at 9.1 s sees that a client was told entry 42 was committed, but it is gone. The invariant is broken.
 The developer runs seed 77192 on a laptop with a debugger. The same events occur at the same moments. She sets a breakpoint at the vote handler at simulated time 3.4 s, sees the missing log-length comparison, adds it, and runs the seed again: it passes. She adds seed 77192 to the regression list.

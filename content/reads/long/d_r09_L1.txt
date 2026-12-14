@@ -195,6 +195,13 @@ diagram:
        |       |       |       |    2. each returns top (from+size) ids
     shard0  shard1  shard2  shard3  3. merge to global top-k
     (+ replicas on other nodes)     4. fetch docs for winners only
+flow:
+  Client [client: search request] -> Coordinator [svc: any node] : red running shoes | Any node can be the coordinator. It analyzes the text into the terms red, run and shoe.
+  Coordinator -> Shard 0 [search: segments], Shard 1 [search: segments], Shard 2 [search: segments], Shard 3 [search: segments] : query each shard | The coordinator sends the query to one copy of every shard.
+  Shard 0, Shard 1, Shard 2, Shard 3 -> Coordinator : top (from+size) ids | Each shard scores its own documents with BM25 and returns only ids and scores, not the documents.
+  * Coordinator: global top-k | The coordinator merges the shard lists into one global top-k list.
+  Coordinator -> Shard 0, Shard 2 : fetch docs for winners | Only the shards that hold winning documents are asked for the full text. This saves network and disk work.
+  Coordinator -> Client : top-k hits | The client gets the final page of results.
 example: Take three tiny product titles and the query "running shoes". Doc 1: "red running shoes for trail running" (6 terms). Doc 2: "blue running shorts" (3 terms). Doc 3: "trail map and red shoes guide shoes shoes" (8 terms). The average length is (6 + 3 + 8) / 3 = 5.67 terms.
 The inverted index has, among others: running → [doc 1 (tf 2), doc 2 (tf 1)] and shoes → [doc 1 (tf 1), doc 3 (tf 3)]. Each term appears in 2 of the 3 documents, so using Lucene's IDF formula \( \ln\left(1 + \frac{N - n + 0.5}{n + 0.5}\right) \) = ln(1 + 1.5/2.5) = ln(1.6) = 0.47. Use k1 = 1.2 and b = 0.75. BM25 for one term is
 \[ \text{IDF} \times \frac{\text{tf} \times (k_1 + 1)}{\text{tf} + k_1 \times \left(1 - b + b \times \frac{\text{length}}{\text{average length}}\right)} \]
@@ -355,6 +362,14 @@ diagram:
 
   concurrency = number of live envs      state lives OUTSIDE:
   1 request per env at a time            S3 / DynamoDB / queue / cache
+flow:
+  Event [client: HTTP S3 queue or timer] -> Front end [gateway: auth and routing] : event | The front end checks the call and finds the function configuration.
+  Front end -> Placement [svc: finds an environment] : no idle env | Placement looks for an idle environment for this function. This time it finds none.
+  Placement -> Environment [worker: microVM] : start microVM | It picks a host and starts a new sandbox. A microVM starts in about 125 ms.
+  * Environment: init code done | Code and runtime load, and init code runs. This is the cold start: 100 ms to over 1 s.
+  Front end -> Environment : run handler | The environment runs the handler. It handles one request at a time.
+  Front end -> Environment : next event, warm | The idle environment stays alive for minutes, so the next request skips the cold start and runs in about ms.
+  Environment -> State [store: S3 or DynamoDB] : read and write state | State must live outside the environment, because the environment is destroyed after it stays idle.
 example: Price a simple API handler on Lambda. It uses 512 MB (0.5 GB) and runs 100 ms. Compute per request: 0.5 GB × 0.1 s = 0.05 GB-s, and at $0.0000166667 per GB-s that is $0.00000083. The request fee is $0.20 per million, or $0.0000002. Total: about $0.000001 per request, or $1.03 per million requests (the free tier and discounts for Arm aside).
 Spiky workload: 2 million requests per day, mostly in a few busy hours. Monthly cost: 60 million × $1.03 per million ≈ $62. A single always-on instance that serves this (and a second for availability) costs about 2 × $106 = $212 per month for a 4-vCPU Arm instance at roughly $0.145 per hour, plus patching and monitoring. Serverless is clearly cheaper, and there is nothing to scale.
 Steady workload: 100 requests per second all day. That is 100 × 2,592,000 s = 259.2 million requests per month. Cost: 259.2 × $1.03 ≈ $268. If the handler waits mostly on a database (I/O-bound), two instances at about $212 can serve the same load, so costs are comparable and the instances cost operations effort. At 1,000 requests per second, serverless costs about $2,680 per month, while perhaps 10 to 15 instances ($1,000 to $1,600) would serve it. Past a certain constant rate, provisioned capacity wins on price; the break-even is where average utilisation of provisioned capacity stays high.
@@ -594,6 +609,16 @@ diagram:
 
   loop:  observe actual -> compare with spec -> act -> repeat
          (HA: controllers use a Lease; only the leader acts)
+flow:
+  Operator [user: kubectl or CI] -> API server [gateway: control plane] : desired state YAML | The user declares what should run. The API server accepts it.
+  API server -> etcd [db: Raft 3-5 members] : store spec | The spec is saved in etcd. Raft keeps the 3 to 5 members in agreement.
+  API server -> Controller manager [svc: reconcile loops] : watch: new Deployment | The controller watches the API server and compares the actual state with the spec.
+  + Controller manager -> API server : create Pods
+  API server -> Scheduler [svc: filter score bind] : watch: unbound Pod | The scheduler filters nodes, scores them and binds the Pod to one node.
+  + Scheduler -> API server : bind Pod to node
+  API server -> Kubelet [worker: node and runtime] : Pods bound to my node | Each kubelet watches for Pods bound to its node, runs them, and reports status back.
+  + Kubelet -> API server : report status
+  * Controller manager: leader holds Lease | In a high-availability setup, controllers use a Lease. Only the leader acts, so two copies do not fight.
 example: Walk through a rolling update. A Deployment has 10 replicas of v1 with maxSurge 25% and maxUnavailable 25%. Surge rounds up: 25% of 10 = 2.5, so 3 extra pods are allowed. Unavailable rounds down: 2.5 becomes 2 pods that may be missing. So the cluster may hold at most 13 pods and must keep at least 8 available. You change the image to v2. Step 1: the controller creates the new ReplicaSet and scales it up to 3, while the old one stays at 10 (13 pods in total). The old ReplicaSet can also scale down by 2 right away (to 8), keeping 8 available. Step 2: as each v2 pod passes its readiness probe, the controller removes old pods and starts new ones, always staying between 8 available and 13 total. After about 4 or 5 such waves, there are 10 v2 pods and 0 v1 pods. If v2 never becomes ready (it crashes at start), the new pods stay unready, the rollout stalls with 8 healthy v1 pods still serving, and you roll back with one command. Users see no outage.
 Now a node failure with the default settings. At time 0, a node loses power. It runs 6 pods from 3 different Deployments. The kubelet stops renewing its Lease. After about 40 seconds without a heartbeat, the node controller marks the node NotReady/Unknown and puts the taint node.kubernetes.io/unreachable:NoExecute on it. Pods get a default toleration for this taint of 300 seconds, so nothing happens for 5 minutes, and during that time the Service may still send requests to dead pod addresses until their readiness status turns false (the endpoint controller removes unready pods once the node is Unknown). At about 340 seconds, the 6 pods are evicted. Their ReplicaSets each see fewer pods than the desired count and create replacements, the scheduler binds them to healthy nodes in under a second, and the kubelets pull the images (cached or not) and start them. Total time to full capacity: roughly 6 minutes. If this is too slow for your service, set a shorter tolerationSeconds (for example 30 to 60) and run enough replicas across several nodes and zones that losing one node does not hurt.
 Finally, the scale of the HPA. A service has 10 replicas, each requesting 500 millicores, and the CPU target is 50% of the request. Current average use is 80% of the request. Desired replicas = ceil(10 × 80 / 50) = 16. The HPA raises the Deployment to 16; if the cluster has no room, 6 pods stay Pending, which the node autoscaler sees and answers by adding a node (taking one to several minutes). Setting a lower target (such as 60% instead of 80%) leaves headroom for this delay.
@@ -753,6 +778,13 @@ diagram:
                               +-----------+
   Point-in-time rule: use feature row with ts <= example time,
   latest such row; never a row from the future.
+flow:
+  Raw events [log: tables and streams] -> Feature pipelines [worker: batch and stream] : events | Batch jobs compute slow features like 90-day averages; stream jobs compute fast ones like clicks in 10 minutes.
+  Feature pipelines -> Registry [db: definitions] : name entity source version | One definition per feature, with its owner and freshness target, so both stores compute the same thing.
+  Feature pipelines -> Offline store [lake: full history] : rows with timestamps | Every value is kept with the time it became valid, so the table can answer "as of" questions.
+  Offline store -> Training [job: point-in-time join] : value as of event time | Each example gets the latest row at or before its event time, never a value from the future.
+  Offline store -> Online store [cache: Redis or DynamoDB] : materialize latest | A job copies only the newest value per entity: key device_id, value the feature vector.
+  Model service [svc: live request] -> Online store : lookup device_id | The service gets the whole vector in one round trip, about 1 to 10 ms at p99.
 example: Take an ad click-through model. The entity is a device, and the feature is impressions_7d, the number of ads the device saw in the previous 7 days, recomputed daily at midnight. For device D1 the offline store has rows: Jan 1, value 20; Jan 8, value 35; Jan 15, value 80 (the device became very active on Jan 11). Each row is valid from its timestamp until the next one.
 Training examples for D1: example A happened on Jan 10 at 14:00 with label click = 0; example B on Jan 16 at 09:00 with click = 1. A point-in-time join gives A the Jan 8 value (35), the latest row at or before Jan 10, and gives B the Jan 15 value (80). Now see the mistake. If we join on the latest value without a time condition (which is easy to do by accident with a plain join to a "current" table), then both A and B get 80. For A, 80 includes impressions from Jan 11 to 15, which had not happened yet when the ad was shown: the model learns that "high impressions" goes with the label in a way it can never use in production. Offline AUC looks better; online AUC is worse. This is leakage, and it is the reason for the point-in-time join.
 Now the online side, and a second trap about time. Suppose the daily job runs after midnight and finishes at 00:30. The value for Jan 16 is computed from data up to the end of Jan 15, but it only exists in the online store from 00:30 on Jan 16. If the offline table stamps this row with the logical date Jan 16 00:00, then a training example at 00:10 on Jan 16 is joined with a value that serving could not have had at that moment: the job had not finished. The offline and online worlds now disagree for 30 minutes every day. The fix is to stamp each feature row with the time it became available (Jan 16 00:30), so that the point-in-time join and the online store behave the same. The lesson: timestamp features by when they become available, not by the period they describe.

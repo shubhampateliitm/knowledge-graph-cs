@@ -132,6 +132,15 @@ diagram:
         ^                                           |
         | graph updates (merge / split)             v
    identity graph                          bidder / ad server
+flow:
+  Spark job [worker: daily batch] -> Profile service [svc: merge and auth] : bulk upsert | The batch path writes full profiles or changed fields once a day or every few hours.
+  Flink consumer [worker: Kafka stream] -> Profile service : field updates | The stream path updates fast fields within seconds. A write with an older field version is dropped.
+  Profile service -> Profile table [db: traits segments counters] : write by household ID | The record is keyed by household ID. Each field has its own timestamp and owner.
+  Bidder [svc: bid request] -> Profile service : read by device ID | The bidder has about 100 ms in total, so the profile read gets a p99 of a few milliseconds.
+  Profile service -> Alias table [db: device to household] : dev:8f3a to hh:1204 | The alias table maps a device ID to its household ID first.
+  Profile service -> Profile table : read hh:1204 | One lookup returns the whole record, so the record stays small.
+  Profile service -x> Bidder : timeout, no profile | After a hard client timeout the bidder bids without the profile. Blocking the auction is worse.
+  Identity graph [svc: links devices] ~> Alias table : merge or split | Graph updates change the alias table, and the household profile is rebuilt from the event log.
 example: Size a store for 500 million devices. All numbers are illustrative. The identity graph maps them to about 200 million households, and the store keeps one profile per household plus one alias row per device.
 Profile size. Traits: 600 bytes. Segment IDs: 80 segments at 4 bytes = 320 bytes. Counters and 8 daily buckets: 300 bytes. An int8 embedding with 128 dimensions: 128 bytes. Overhead for keys and bin names: 150 bytes. The total is about 1.5 KB. For 200 million households, the data is 200M × 1.5 KB = 300 GB. The alias table has 500M rows of about 40 bytes each (device key and household key) = 20 GB. The total is about 320 GB. With replication factor 2, that is 640 GB. If you keep the disk at most 50% full, you need about 1.3 TB of flash.
 Memory. Aerospike keeps a 64-byte index entry per record in RAM. There are 700 million records (200M profiles and 500M alias rows), so the index is 44.8 GB. With replication factor 2, it is about 90 GB of RAM in the cluster. If you keep profiles per device instead, that is 500M records of 1.5 KB = 750 GB, 1.5 TB with replicas, and a 64 GB index. The household design saves space, but it adds the alias read.

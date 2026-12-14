@@ -1,0 +1,124 @@
+# r7: deep-read flows (osi to convexity)
+# skip osi: stack of layers with headers, no real message path
+# skip symcrypto: AES rounds and CTR formulas, not parts that send messages
+# skip signatures: hash and sign steps plus a certificate chain, mostly a formula and a list
+# skip relmodel: tables and query forms, not parts that send messages
+# skip relalgebra: query plan trees, a tree not a message path
+# skip scheduling: queue picture with decision points inside one kernel
+# skip filesystems: disk layout and directory lookup, a layout
+# skip iomodels: three side by side call patterns, a comparison
+# skip nscgroups: kernel tree and namespace list, not messages
+# skip parsing: token list and parse tree, a tree and a grammar
+# skip interpreters: bytecode and stack values, a trace of one machine
+# skip controlhijack: stack memory layout
+# skip swe: module layers and a delivery loop, not a message path
+# skip pnp: set diagram and growth table
+# skip tensoralg: memory strides and shapes
+# skip convexity: curve and formulas
+
+@@ ethernet
+flow:
+  Host A [client: MAC A port 1] -> Switch S [gateway: 4 ports] : frame A to B | Host A sends a frame for B. The switch does not know B yet.
+  * Switch S: learn A=1 | The switch reads the source MAC and records that A is on port 1.
+  Switch S -> Host B [client: MAC B port 2], Host C [client: MAC C port 3], Host D [client: MAC D port 4] : flood to ports 2 3 4 | B is unknown, so the switch floods the frame to all other ports.
+  Host B -> Switch S : frame B to A | Host B answers. The switch learns that B is on port 2.
+  Switch S -> Host A : port 1 only | A is known now, so the reply goes to port 1 only and no flood is needed.
+  Host C -> Switch S : frame C to A | Host C sends a frame to A. The switch learns that C is on port 3.
+  * Switch S: A=1 B=2 C=3 | The MAC table now holds three entries, and later frames to A, B or C go to one port.
+
+@@ sockets
+flow:
+  Server program [worker: bind 8080 listen 128] -> Kernel socket [svc: TCP state] : socket bind listen | The program asks for a TCP endpoint, claims port 8080 and marks it as accepting connections.
+  Client [client: remote machine] -> Kernel socket : SYN | The kernel answers the SYN for port 8080 itself. The program does not need to run for the handshake.
+  Kernel socket -> Accept queue [queue: finished connections] : handshake done ACK | After the three-way handshake, the connection waits in the accept queue.
+  Accept queue -> Server program : accept gives fd 4 | The program takes one finished connection and gets a new descriptor for that client.
+  Client -> Kernel socket : data | Incoming data goes into the receive buffer of that socket. The program reads it with recv.
+  Server program -> Kernel socket : send data | The kernel keeps the data in the send buffer until the client acknowledges it, then frees it.
+  Kernel socket -> Client : data | The kernel sends the data to the client and waits for the ACK.
+  * Kernel socket: FIN then TIME_WAIT 60 s | After close, the side that closed first keeps the socket in TIME_WAIT for 60 seconds.
+
+@@ rpc
+flow:
+  App code [client: get 42] -> Client stub [svc: serialize args] : get(42) | The app calls a normal function. The stub turns the arguments into bytes.
+  Client stub -> Connection pool [gateway: long-lived sockets] : request frame 3 | The stub adds a request id and a deadline, then sends the frame on a pooled connection.
+  Connection pool -> Server skeleton [svc: deserialize] : request frame | The skeleton reads the bytes back into arguments. It must be strict, because the input is untrusted.
+  Server skeleton -> Service code [worker: get id to acct] : call method | The skeleton calls the real method with the decoded arguments.
+  Service code -> Server skeleton : account | The method returns its result, and the skeleton serializes the reply.
+  Server skeleton -> Connection pool : reply 7 | The reply or an error status goes back on the same connection.
+  Connection pool -x> Client stub : timeout | If no reply comes, the client cannot tell if the request or reply was lost or the server is slow.
+
+@@ bgp
+flow:
+  AS 64500 [ext: owns 203.0.113.0/24] -> AS 64511 [ext: provider] : announce prefix | The owner announces its prefix to its provider. The path so far is just 64500.
+  AS 64500 -> AS 64514 [ext: transit] : announce prefix | The owner announces the same prefix to a second neighbour.
+  AS 64514 -> AS 64512 [ext: peer] : AS_PATH 64514 64500 | Each AS adds its own number at the front of AS_PATH before it passes the route on.
+  AS 64511 -> AS 64510 [gateway: us] : AS_PATH 64511 64500 | We hear the route from our paid provider. The path has length 2 and local pref 100.
+  AS 64512 -> AS 64510 : AS_PATH 64512 64514 64500 | We hear it from a free peer. The path has length 3 and local pref 200.
+  * AS 64510: best path via peer | LOCAL_PREF is compared first, so the longer peer route with 200 wins over the provider route with 100.
+
+@@ sql
+flow:
+  Client [client: SQL text] -> Parser [svc: lexer and grammar] : SELECT city count | The lexer cuts the text into tokens. The parser builds a syntax tree from the grammar.
+  Parser -> Analyzer [svc: names and types] : syntax tree | The analyzer resolves table names, column types and functions against the catalog.
+  Analyzer -> Optimizer [svc: laws and cost] : logical plan | The query becomes a tree of relational algebra: Limit, Sort, Aggregate, Filter, Join, Scan.
+  Optimizer -> Executor [worker: iterators or batches] : physical plan | The optimizer uses algebra laws, statistics and cost. It picks a hash aggregate and a broadcast hash join.
+  Executor -> Tables [store: orders and customers] : scan with filter | The filter amount > 1000 is pushed down to the reader, so fewer rows are read.
+  Executor -> Client : result rows | The executor returns the final rows to the client.
+
+@@ acid
+flow:
+  App [client: BEGIN transfer] -> Buffer pool [cache: pages A and B in RAM] : update A and B | The app moves 5000 from A to B. The pages change in memory only: A 12000 to 7000.
+  Buffer pool -> WAL [log: append-only on disk] : log records L1 L2 | Each change first creates a log record with the old and new values.
+  App -> WAL : COMMIT L3 + fsync | Commit is answered only after the commit record is durable on disk. This is one sequential write.
+  WAL -> App : committed | The app gets its answer. The data pages are still only in memory.
+  Buffer pool ~> Data files [store: pages A and B] : write later | Pages are written later in any order. The WAL rule says their log is durable first.
+  * WAL: crash before L3 | There is no commit record, so recovery undoes the work and A and B stay unchanged.
+  * WAL: crash after L3 | The commit record is on disk, so recovery redoes the work from the log: A is 7000 and B is 8000.
+
+@@ pagecache
+flow:
+  App [client: read 4096] -> Page cache [cache: RAM 4 KB pages] : read(fd buf 4096) | The kernel looks up the page by file offset. A hit is copied to the buffer with no device access.
+  Page cache -> App : page copied | On a hit the call returns at once, in well under a microsecond.
+  Page cache -> Block layer [svc: kernel I/O] : miss: read page | On a miss the kernel allocates a page and reads from the device. The calling thread sleeps.
+  Block layer -> SSD [store: NVMe SSD or disk] : read request | The block layer sends the read to the device.
+  SSD -> Page cache : page data | The interrupt marks the page up to date and wakes the thread. Other readers share this one read.
+  App -> Page cache : write(fd buf 4096) | A write only changes the cached page and marks it dirty. The call does not wait for the disk.
+  Page cache ~> Block layer : writeback | Dirty pages go to disk when they are older than 30 s or above 10% of memory, or on fsync.
+
+@@ mmap
+flow:
+  Process [client: touches mapped address] -> MMU [svc: page table PTE] : load from address | The first access finds no page table entry, so the CPU raises a page fault.
+  MMU -> Fault handler [svc: kernel: find VMA] : PAGE FAULT | The kernel finds the VMA that says this address is backed by file F and asks the file system for the page.
+  Fault handler -> Page cache [cache: pages of F] : look up page | If the page is cached this is a minor fault. It costs about 0.5 to 1 µs.
+  Page cache -> MMU : add PTE | The kernel writes a page table entry and the instruction runs again.
+  Page cache -> File F [store: on disk] : major fault: read | If the page is not cached the kernel reads it from disk. The thread sleeps until the read is done.
+  Process -> Page cache : store to MAP_SHARED page | The first store faults and marks the page dirty.
+  Page cache ~> File F : flusher or msync | Dirty pages are written back to the file later.
+
+@@ allocators
+flow:
+  Thread A [worker: malloc 100 B] -> Thread cache [cache: size class 112 B] : request 100 B | The request is rounded up to the size class 112 B. A malloc is a pop from the local list.
+  Thread cache -> Thread A : block 112 B | A free is a push. No lock is needed, so the common case is fast.
+  Thread cache -> Central lists [cache: shared and locked] : refill batch | When the local list is empty, the cache takes a batch from the shared central lists.
+  Thread cache ~> Central lists : flush batch | When the local list is too long, a batch goes back to the central lists.
+  Central lists -> OS [ext: mmap or brk] : get pages | When the central lists are empty they get pages from the OS. Each page is cut into 112 byte slots.
+  Thread A -> OS : request over 128 KB | A large request goes straight to mmap and is returned to the OS on free.
+
+@@ ebpf
+flow:
+  Loader [client: bytecode from clang] -> Verifier [svc: kernel checks] : bpf() syscall | The loader sends eBPF bytecode to the kernel. The verifier must accept it before anything runs.
+  * Verifier: CFG and DFS | Step 1 builds the control-flow graph and rejects dead code. Step 2 simulates every path, and step 3 prunes states with a cap of 1M.
+  Verifier -> JIT [svc: native code] : accepted | The JIT turns the bytecode into x86-64 or ARM64 machine code.
+  JIT -> Hook [gateway: XDP kprobe cgroup LSM] : attach | The program is attached to an event: packets in the driver, a kernel function or a policy point.
+  Hook -> Maps [cache: eBPF maps] : event runs program | Each event runs native code with a context pointer. The program reads and writes maps.
+  Agent [worker: user-space agent] -> Maps : read and update | The user-space agent shares the same maps, so it can read results and change settings.
+  Verifier -x> Loader : rejected | An unsafe program is refused and never runs in the kernel.
+
+@@ jit
+flow:
+  Interpreter [worker: tier 0] -> C1 [svc: tier 3 with profiling] : about 200 calls | A method that is called about 200 times is compiled by C1. The code now collects branch and type data.
+  C1 -> C2 [svc: tier 4 optimizing] : thousands of calls | A hot method goes to C2 with its profile. C2 builds an SSA graph, inlines and devirtualizes.
+  C2 -> Code cache [store: machine code] : install | The compiled code is placed in the code cache and the entry point is switched for the next call.
+  Interpreter -> Code cache : next call | The next call uses the machine code. shape.area() is inlined with a guard if cls != Circle.
+  Code cache -x> Interpreter : guard failed: deoptimise | When the guard fails, the runtime rebuilds the frames and goes back to the interpreter.
+  * C1: profile again | The method runs slowly again, collects a new profile and can be compiled with the new facts.

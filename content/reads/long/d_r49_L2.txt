@@ -277,6 +277,14 @@ diagram:
   t=0      C crashes, but is still listed
   t=10     lease expires, C is deleted from the registry
   t=10.05  watchers are told; clients stop sending traffic to C
+flow:
+  Instance A [svc: payment instance] -> Registry [db: etcd Consul K8s API] : register + lease TTL 10 s | Each instance registers itself and renews its lease every few seconds. Raft with a quorum keeps the registry correct.
+  Instance C [svc: crashing instance] -> Registry : register + lease | Instance C is also listed, until it stops renewing.
+  Registry -> Client [client: sidecar or gRPC lib] : watch stream of endpoints | The client watches a stream of endpoints, so it does not poll.
+  * Instance C: crashed at t=0 | C crashes at t=0 but it is still listed. Clients may still send traffic to it.
+  Registry -x> Instance C : lease expires, removed | At t=10 s the lease expires and C is deleted from the registry.
+  Registry -> Client : endpoint C removed | Watchers are told at about t=10.05 s. Clients stop sending traffic to C.
+  Client -> Instance A : request | The client picks a healthy instance and retries another one on error.
 example: A bidder service runs on 10 instances behind a client-side balancer, taking 5,000 requests per second in total, and a bid must return within 100 ms. Each instance registers in etcd with a lease TTL of 10 seconds and renews every 3 seconds. Each also exposes a readiness endpoint that the platform calls every 5 seconds, with `failureThreshold` 3.
 Case 1, a hard crash. Instance C dies at t = 0, and the worst case is that it died just after renewing. Its lease lasts until t = 10 s. Each instance gets about 5,000 / 10 = 500 requests per second, so in the 10 seconds before removal about 500 × 10 = 5,000 requests go to a dead address. Each fails fast with a connection error (refused) or slowly with a timeout. If the client retries on a different instance after a connect error, the user sees almost nothing, but the retries add 5,000 extra requests spread over the other nine, about 4% more load. If the failures are timeouts of 100 ms, those requests are lost for the auction. Passive ejection helps: if the proxy ejects an instance after 5 consecutive failures, C is out within about 10 ms of traffic (5 failures at 500 per second), long before the lease expires.
 Case 2, a stuck instance. Instance D keeps renewing its lease, because its heartbeat thread is separate, but its worker pool is exhausted and every request times out. The lease says "alive", so only the readiness probe can find it. With a 5 s period and 3 failures, D leaves the list after 15 s, and the loss is 15 × 500 = 7,500 requests. This is why the heartbeat should be tied to real health, or the proxy should use passive ejection as well.
@@ -433,6 +441,12 @@ diagram:
   KLL compactors: level 0 [ w=1 ] -> sort, keep every 2nd ->
                   level 1 [ w=2 ] -> sort, keep every 2nd ->
                   level 2 [ w=4 ]
+flow:
+  Host A [svc: latencies] -> Merge [worker: add counts] : sketch (2 KB) | Each host keeps its own small sketch of latencies and sends only the sketch, not raw values.
+  Host B [svc: latencies] -> Merge : sketch (2 KB) | A second host sends its sketch in the same way.
+  Host C [svc: latencies] -> Merge : sketch (2 KB) | The third host sends its sketch too.
+  Merge -> Fleet sketch [store: merged sketch] : counts add per bucket | Counts add up bucket by bucket. With alpha = 10 percent, each answer is within 10 percent of the true value.
+  Fleet sketch -> Query [client: dashboard] : p50 p99 p99.9 | Any quantile can be read from the merged sketch. An average of per-host p99 values is wrong and can be 25x off.
 example: The trap first. Server A handled 1,000 requests: 990 took 10 ms and 10 took 20 ms. Its p99 is the 990th value in sorted order, which is 10 ms. Server B handled 10 requests, all taking 1,000 ms, so its p99 is 1,000 ms. The average of the two p99s is (10 + 1,000) / 2 = 505 ms. The p99 of the combined 1,010 requests is the value at rank 0.99 × 1,010 ≈ 1,000 in sorted order. The sorted list has 990 values of 10 ms (ranks 1 to 990), then 10 values of 20 ms (ranks 991 to 1,000), then 10 values of 1,000 ms. Rank 1,000 is 20 ms. So the true fleet p99 is 20 ms and the averaged figure of 505 ms is 25 times too large. Taking the maximum of the p99s (1,000 ms) is wrong in the other direction. A rare slow server dominates one and is washed out in the other.
 Now do it with a DDSketch with α = 10%, so \( \gamma = 1.1/0.9 = 1.2222 \) and \( \ln\gamma = 0.2007 \). The value 10 ms goes to bucket ⌈ln 10 / 0.2007⌉ = ⌈2.3026 / 0.2007⌉ = ⌈11.47⌉ = 12. The value 20 ms goes to ⌈2.9957 / 0.2007⌉ = ⌈14.93⌉ = 15. The value 1,000 ms goes to ⌈6.9078 / 0.2007⌉ = ⌈34.42⌉ = 35. Server A's sketch is {12: 990, 15: 10}. Server B's is {35: 10}. Merging adds the counts: {12: 990, 15: 10, 35: 10}, with 1,010 values in total.
 To read p99, find the rank ⌈0.99 × 1,010⌉ = 1,000 and walk the buckets in order: bucket 12 holds ranks 1 to 990, bucket 15 holds ranks 991 to 1,000. Rank 1,000 falls in bucket 15, so the answer is \( 2\gamma^{15}/(\gamma+1) \approx 18.3 \) ms. The true value is 20 ms, so the error is 8.7%, within the 10% guarantee. The state is three numbers instead of 1,010 values, and it would still be three numbers for a billion values of the same shape.
@@ -585,6 +599,13 @@ diagram:
                            [P1: row for user_id 77]
      cost: 2 lookups;  write: row on P1 + index entry on I2
                        (sync = 2PC, or async = index lag)
+flow:
+  Client [client: email=a@b.com] -> Index I2 [db: global index by email] : lookup email | A global index is partitioned by hash(email). One hash finds the right index partition.
+  Index I2 -> P1 [db: users row 77] : user_id 77 | The index entry points to user_id 77. A second hop reads the row from partition P1.
+  P1 -> Client : row | The global index costs 2 lookups per read, not 4.
+  Client ~> P0 [db: local index] : scatter to all | With local indexes the query goes to all 4 partitions. Latency is the slowest one.
+  Client ~> P1 : hit | Only P1 has the row. P0, P2 and P3 return empty. Gather and merge cost 4 lookups.
+  * Index I2: lag on async write | A write goes to P1 and I2. If the index is async, it lags; if sync, it needs two-phase commit.
 example: A users table has 80 million rows in 8 partitions (10 million rows each), partitioned by `hash(user_id)`. Each partition can serve 1,000 index lookups per second and each lookup takes 1 ms. Users log in by email.
 With a local email index, a login query goes to all 8 partitions: 8 lookups for one answer. The cluster can serve 1,000 such queries per second at most (every query uses one lookup slot on every partition), whatever the number of partitions. The latency of a query is the maximum of 8 replies. If each reply is slow (above 10 ms) with probability 1%, the chance that at least one of the 8 is slow is 1 − 0.99⁸ ≈ 7.7%. With 100 partitions it would be 1 − 0.99¹⁰⁰ ≈ 63%, and then the 1% tail of single lookups becomes the typical case for the whole query. This is the tail-latency effect of scatter–gather.
 With a global index on email, partitioned by `hash(email)`, a login goes to one index partition (1 ms), gets the user_id, then makes a second call to the base partition (1 ms). This is 2 lookups, in sequence, about 2 ms, and the capacity is 8 × 1,000 / 2 = 4,000 logins per second, four times the local design, and it grows with more partitions. If the index stores the password hash and the status as a projection, the second hop disappears and the capacity is 8,000 per second.
@@ -665,6 +686,13 @@ diagram:
 
   PostgreSQL clock sweep:  hand -> [usage 2] [usage 0] [usage 5] ...
   sweep: decrement; evict first unpinned frame with usage 0
+flow:
+  B-tree code [svc: query] -> Page table [cache: page id to frame] : get_page(file 4711) | The query asks for page 4711. The page table maps page ids to frames.
+  Page table -> Frame 17 [cache: pin 1 usage 3] : hit | On a hit, frame 17 already holds page 4711. The page is pinned while it is in use.
+  Page table -x> Clock sweep [worker: pick a victim] : miss | On a miss, the pool must free a frame. It picks an unpinned frame with the clock or LRU rule.
+  Clock sweep -> WAL [log: write ahead log] : flush log up to page LSN | If the victim page is dirty, the log is flushed first. Then the page is written, and the frame is reused.
+  Clock sweep -> Disk [store: disk or SSD] : read page 4711 | The page is read from disk into the free frame, and the query continues.
+  Background writer [worker: checkpointer] ~> Disk : write dirty pages early | Dirty pages are written in the order of oldest change, so recovery after a crash stays short.
 example: Take a pool of 3 frames, a clock hand and a reference bit for each frame, and the access sequence 1, 2, 3, 1, 4, 2, 5, 1 (simplified to a single reference bit).
 Accesses 1, 2 and 3 are misses and fill the frames; all bits are 1 and the hand is at frame 0. Access 1 is a hit. Access 4 is a miss with no free frame. The hand sweeps: frame 0 has bit 1, clear it, move on; frame 1, clear; frame 2, clear; back to frame 0, bit 0, evict page 1. The frames are [4, 2, 3] with bits [1, 0, 0] and the hand at frame 1. Access 2 is a hit (bit set), giving bits [1, 1, 0]. Access 5 is a miss: the hand at frame 1 has bit 1, so clear it and move to frame 2, bit 0, evict page 3. Frames [4, 2, 5], bits [1, 0, 1], hand at frame 0. Access 1 is a miss: frame 0 has bit 1, clear it, frame 1 has bit 0, evict page 2. Total: 2 hits out of 8. A strict LRU on the same sequence gets 1 hit. A sample this small proves nothing, but it shows that clock is a cheap approximation that gives similar results, and that it needs only one bit write on a hit and no list manipulation.
 Now the value of the hit ratio. Say a memory access takes 0.1 microseconds and an SSD read 100 microseconds. At a 99% hit ratio the average page access costs 0.99 × 0.1 + 0.01 × 100 ≈ 1.1 microseconds. At 95% it is 0.95 × 0.1 + 0.05 × 100 ≈ 5.1 microseconds, nearly five times worse. At 99.9% it is about 0.2 microseconds. With a hard disk (10 ms per miss) a 99% ratio gives 100 microseconds on average, which is why the same ratio that is fine on SSD is painful on disk. The misses dominate, so small changes in hit ratio at the top matter a lot.

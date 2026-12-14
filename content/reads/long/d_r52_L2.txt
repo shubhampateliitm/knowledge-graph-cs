@@ -603,6 +603,11 @@ diagram:
                                      +-----------+   +-----------+
    PIPES AND FILTERS:  source -> [parse] -> [filter] -> [count] -> sink
    EVENT-DRIVEN:  producer -> [ broker log ] -> consumers A, B, C ...
+flow:
+  REST adapter [gateway: inbound adapter] -> Domain core [svc: rules and no I/O] : PlaceOrder | An inbound adapter calls the inbound port PlaceOrder. The core owns this port and defines it in its own language.
+  Kafka consumer [worker: inbound adapter] -> Domain core : PlaceOrder | A second adapter uses the same port, so a new way to send input does not change the business rules.
+  Domain core -> SQL adapter [db: outbound adapter] : OrderRepo | The core calls its outbound port OrderRepo. The SQL adapter turns the call into a query.
+  Domain core ~> Event publisher [topic: outbound adapter] : OrderPlaced | The core also publishes an event through a second outbound port. Any interested consumer can read it later.
 example: Pipes-and-filters first, since you can try it now. To find the five client addresses with the most server errors in a web log:
 ```bash
 cat access.log | grep ' 500 ' | cut -d' ' -f1 \
@@ -870,6 +875,13 @@ diagram:
    borrow -> run transaction -> release
    wait queue when all server connections are busy;
    timeout -> error to the caller (fail fast)
+flow:
+  App instances [client: 40 pools of 20] -> PgBouncer [gateway: transaction mode] : borrow connection | 40 app instances with 20 clients each make 800 clients. PgBouncer accepts them all with little memory.
+  PgBouncer -> PostgreSQL [db: 30 real connections] : BEGIN ... COMMIT | PgBouncer binds one of 30 real server connections to a client only for the length of a transaction.
+  PostgreSQL -> PgBouncer : result | PostgreSQL runs one OS process per connection, so keeping the count near 30 to 50 on 16 cores helps throughput.
+  PgBouncer -> App instances : release | After COMMIT the server connection goes back to the pool and the next waiting client can use it.
+  PgBouncer -> Wait queue [queue: when all busy] : no free connection | When all server connections are busy, the caller waits in a queue until one is released.
+  Wait queue -x> App instances : timeout error | If the wait runs out, the caller gets an error at once (fail fast) and does not pile up.
 example: Take a service in front of PostgreSQL. It has 40 application pods, each with a pool of 20 connections, and the database allows 500 connections on a 16-core machine. That is 800 connections requested against 500 allowed, so the 26th pod fails to start with "too many clients". Raising `max_connections` to 1,000 would let them in, but would use about 1,000 × 10 MB = 10 GB for backends alone, and the database would spend its time switching between processes.
 Look at the real load instead. The service receives 4,000 requests per second. Each request makes one transaction that holds a connection for about 6 ms. By Little's law, the average number of busy connections is 4,000 × 0.006 = 24. At peak, with a 2 times burst, about 48. That is right in the range of 2 × 16 + a few disks, about 35 to 50. So the database needs about 50 server connections, not 800. The 800 client connections are idle most of the time: on average 24 of them are inside a transaction (3%).
 The fix: place PgBouncer in transaction mode with `default_pool_size = 50` and `max_client_conn = 2000`. Pods keep their pool of 20 (they are cheap now), but real server connections stay at 50. When 60 transactions are in flight at the same moment, the extra 10 wait in PgBouncer's queue for a few milliseconds instead of competing for CPU in PostgreSQL. Estimated queue effect: at 48 busy of 50, utilization is 96%, so waiting is noticeable at the burst peak, which is why you size to about 60 to 70 average, or set the pool to 60 for burst. Always check with a load test.

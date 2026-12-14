@@ -779,6 +779,14 @@ diagram:
 
   later failure: restore state of checkpoint n, seek A to 121 and B to
   96, replay. The result equals a run without failure.
+flow:
+  Coordinator [svc: JobManager] -> Source A [worker: offset 120], Source B [worker: offset 95] : trigger checkpoint n | The coordinator starts checkpoint n at a fixed interval. Each source records its input offset.
+  Source A, Source B -> Count operator [worker: count by key] : barrier Bn | Each source puts barrier Bn into its stream, in line with the data.
+  * Count operator: B aligned, A waits | Bn arrives on B first. Records after Bn on B wait, while A is still processed. This is alignment.
+  Count operator -> Durable storage [store: shared files] : snapshot of state | Bn arrives on A. The operator snapshots its state, uploads it in the background and sends Bn on.
+  Count operator -> Sink [svc: output] : barrier Bn | The barrier moves on to the sink, which acknowledges the checkpoint.
+  Coordinator -> Durable storage : write metadata file | After all tasks acknowledge, the coordinator writes the metadata. Only then is checkpoint n complete.
+  Durable storage -> Count operator : restore state of chk n | After a failure the job loads the state of checkpoint n and the sources seek to A=121 and B=96. The result equals a run without failure.
 example: A Flink job reads two Kafka partitions, A and B, and counts events per key in one keyed operator. Checkpoint 7 is triggered. Source A has read up to offset 120 when the barrier is injected, and source B up to offset 95. Both write these numbers into the checkpoint. The sources put barrier 7 into their streams.
 The counting operator receives barrier 7 from B first. It must not mix records from after the barrier into the state that belongs to checkpoint 7, so it blocks channel B and buffers the records that follow on it, while continuing to process records from channel A, which are still before its barrier (A's offsets 118, 119, 120). When barrier 7 arrives from A, alignment is complete. The state now contains exactly the effect of A's records up to 120 and B's up to 95. Say key X has count 40 and key Y has count 25. The operator uploads its state (in the background), passes barrier 7 to the sink, unblocks channel B and processes the buffered records.
 Thirty more records are processed. Then a machine fails. Recovery loads checkpoint 7: X = 40, Y = 25, and resets the sources to A = 121 and B = 96. The 30 records are read and processed again, and counts end where they would have without the failure. If the sink is a two-phase-commit sink, the output written for those 30 records after checkpoint 7 was in an uncommitted transaction. It is aborted at recovery, and written again, so the external table sees each result once.

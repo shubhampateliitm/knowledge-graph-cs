@@ -1,0 +1,124 @@
+@@ iac
+flow:
+  Pipeline [worker: plan and apply] -> Git repo [store: network.tf cluster.tf] : 1 parse code | The tool reads the configuration files and builds a graph. Each resource is a node, and each reference is an edge.
+  Pipeline -> State file [store: remote with lock] : 2 load state | The state maps names in code to real IDs in the cloud. A remote backend with a lock stops two applies at once.
+  Pipeline -> Cloud API [ext: provider calls] : 2 refresh | The tool reads the live values of each resource. This is how it finds drift, such as a firewall rule added by hand.
+  * Pipeline: plan: + ~ -/+ - | It compares desired and live values for each resource. Each one is create, update, replace or destroy. A person can review this plan.
+  Pipeline -> Cloud API : 4 apply in graph order | The tool walks the graph, runs independent branches in parallel, and waits for each resource to be ready.
+  Pipeline -> State file : record new attributes | After each resource the new attributes are saved. If a step fails halfway, the next run plans only the rest.
+
+@@ observability
+flow:
+  Frontend [svc: span A] -> Cart [svc: span B] : traceparent header | Service A adds the trace ID and its span ID as a header. Service B uses them as the parent of its spans.
+  Cart -> Database [db: span C] : traceparent header | The context must pass from the incoming request to every outgoing call. If not, the trace breaks into pieces.
+  Frontend, Cart, Database -> Collector [worker: agent or gateway] : metrics logs spans (OTLP) | Each service sends all three signals to a collector. It batches, adds attributes, removes sensitive fields and samples traces.
+  Collector -> Metrics TSDB [db: Prometheus] : metrics | Metrics go to a time-series database. Delta-of-delta and XOR encoding cut 16 bytes per sample to 1 to 2 bytes.
+  Collector -> Log store [search: search or columnar] : logs | Logs go to a search engine or cheaper columnar storage that indexes fewer fields.
+  Collector -> Trace store [store: keyed by trace ID] : tail-sampled traces | Tail sampling waits for the whole trace. It keeps all traces with errors or high latency plus a small random share.
+  Engineer [user: on call] -> Metrics TSDB : alert on SLO burn | The engineer starts from an alert, finds the failing service on a dashboard, then follows an exemplar to a trace and its logs.
+
+@@ security
+flow:
+  User [user: person and device] -> Access proxy [gateway: no trust in network] : 1 SSO + MFA passkey | The user signs in with a passkey and the device state is checked. An attacker without identity is blocked here.
+  Access proxy -> Policy engine [svc: RBAC ABAC OPA] : 2 token (15 min) | A short-lived token states who the caller is. The policy engine decides, and the default is deny.
+  Policy engine -> Service A [svc: SPIFFE ID] : allow | Only a request that the policy allows reaches the services.
+  Service A -> Service B [svc: SPIFFE ID] : 3 mTLS | Both sides show certificates, so each knows who the other is. The certificates rotate in hours.
+  Service B -> Data store [db: envelope-encrypted] : 4 data | Each object has its own data key. A master key in the KMS wraps the data key, so a stolen disk is useless.
+  Service B ~> SIEM [svc: detection] : 5 audit logs | Logs from every step go to one place. Detection looks for what does not belong, such as a login from a new country.
+  * Data store: stolen disk is unreadable | Without the master key from the KMS, the stolen data cannot be read.
+
+@@ microservices
+flow:
+  Client [client: web or mobile] -> API gateway [gateway: outside traffic] : POST /orders | The gateway handles all outside traffic and sends the call to the owning service.
+  API gateway -> Orders [svc: team A] : route | Each service has its own repo, pipeline and on-call. No tables are shared.
+  Orders -> Payments [svc: team B] : gRPC charge + key | A timeout limits the wait. The key makes a retry safe, because the server returns the stored result.
+  Orders -x> Payments : timeout | The call times out, so the client retries with backoff and jitter. A circuit breaker opens when many calls fail.
+  Orders -> Orders DB [db: owned by orders] : 1 local transaction | The order and an outbox row are written in the same local transaction. There is no dual write.
+  Orders DB -> Event broker [topic: events] : outbox row via relay | A relay (a poller or change data capture) reads the outbox table and publishes to the broker, at least once. Duplicates are possible.
+  Event broker -> Inventory [svc: team C; idempotent] : OrderPlaced | Consumers handle duplicates safely. Inventory reserves stock and keeps its own data.
+
+# skip vcs: commit DAG and object tree, data structure not message flow
+
+@@ cicd
+flow:
+  Developer [user: push or PR] -> Git platform [svc: version control] : commit or pull request | A push or pull request starts the pipeline through a webhook.
+  Git platform -> CI runner [worker: clean container] : webhook + commit hash | The runner checks out the exact commit, so every result is tied to a hash.
+  CI runner -> Artifact registry [store: image by digest] : image@sha256 (built once) | The build makes one immutable image. The same image goes through all environments, so what you tested is what you deploy.
+  CI runner -> Test database [db: real DB in container] : integration tests | Unit tests take milliseconds. Integration tests use real dependencies, and lint and scans run alongside.
+  Artifact registry -> Staging [svc: smoke tests] : deploy image | The image goes to staging first, where smoke tests run.
+  Staging -> Production [svc: canary 1% then 100%] : promote 1% 10% 50% 100% | The new version takes a growing share of traffic, and each step is checked.
+  Production -x> Artifact registry : metrics worse: rollback | If metrics are worse than the baseline, the pipeline rolls back to the previous artifact automatically.
+
+@@ oltp
+flow:
+  Client [client: app] -> Connection pool [gateway: pool] : SQL | A pool lends a connection, because each connection costs memory and a process or thread.
+  Connection pool -> Executor [svc: parse plan execute] : parsed statement | The planner picks an access path with statistics. A primary key lookup uses the index.
+  Executor -> Buffer pool [cache: pages + B+tree] : index lookup + MVCC check | The root and upper index pages are usually in memory. A snapshot sees only committed versions.
+  Executor -> WAL [log: redo records] : append redo record | The page changes in memory only, and a redo record goes to the log buffer.
+  Executor -> WAL : COMMIT: fsync | One sequential write makes the commit durable. Group commit shares it between transactions.
+  Executor -> Client : committed | The client gets the ack only after the log is on disk.
+  WAL ~> Replica [db: sync or async] : stream WAL | The log streams to replicas. A synchronous replica makes commit wait, an asynchronous one does not.
+  * Buffer pool: checkpoint writes dirty pages | Later a checkpoint writes the dirty pages. After a crash the database replays the WAL.
+
+@@ htap
+flow:
+  App [client: OLTP writes] -> SQL layer [gateway: optimiser] : INSERT UPDATE | The optimiser picks the row or the column format for each table.
+  SQL layer -> Row store [db: TiKV B-tree WAL] : transactional write | Writes go to the row store, which commits through Raft with its own commit timestamps.
+  Row store ~> Column replica [db: delta + stable segments] : Raft log (learner) | The column node is a learner. It gets the same log but has no vote, so it cannot delay a commit.
+  Analyst [user: OLAP queries] -> SQL layer : analytic query | Analytic queries go through the same SQL layer.
+  SQL layer -> Column replica : scan | Scans run on separate nodes, so they cannot take CPU from transactions.
+  Column replica -> Row store : ask commit position | The replica waits until it has applied the log up to that point. The result is a consistent snapshot.
+
+# skip lsh: bands and buckets of hash values, a hashing scheme not a message flow
+# skip sampling: reservoir table and a small collector line, mainly a worked example
+# skip residual: layer diagram of one network block, no messages
+# skip conv: matrix grid and kernel, no messages
+# skip bpe: merge table on text, no messages
+# skip moe: model layer graph with router and experts, no separate parts that send messages
+# skip lora: matrix layout inside one layer
+# skip gans: training loop of two models, a formula and a curve
+# skip interp: vectors, geometry and model internals
+# skip circuitbreaker: state machine of one thing
+# skip antientropy: two hash trees compared, a tree structure
+# skip pow: block header and chain of blocks, data structure
+# skip ann: graph layers and index layout
+# skip flashattn: memory hierarchy and kernel loop, no messages
+# skip mlcompilers: stack of compiler stages, layers without messages
+
+@@ cap
+flow:
+  Client X [client: writes x=2] -> R1 [db: majority side] : write x=2 | The partition splits 5 replicas into 3 and 2. Client X is on the side with R1, R2 and R3.
+  R1 -> R2 [db: majority side], R3 [db: majority side] : replicate x=2 | R1, R2 and R3 form a majority, so the write succeeds. This is the consistency choice.
+  Client Y [client: reads x] -> R4 [db: minority side] : read x | Client Y reaches R4 and R5. The old value of x was 1.
+  R4 -x> R5 [db: minority side] : no majority | R4 and R5 cannot reach a majority. A CP system returns an error or a timeout and gives no answer.
+  * R4: AP choice: answers x=1 (stale) | An AP system still answers with the old value. It could also accept a write x=3 on this side.
+  R1 ~> R4 : after heal: x=2 vs x=3 | Both sides took writes, so after the partition heals the values conflict. A merge rule is needed: last write wins, siblings or a CRDT.
+
+@@ fencing
+flow:
+  C1 [client: GC pause] -> Lock service [svc: lease 30 s] : acquire lock | The lock service grants the lock with a lease of 30 seconds and a fencing token 33.
+  * C1: paused 40 s (GC) | C1 pauses for 40 seconds. Its lease expires after 30 seconds, but C1 does not know this.
+  C2 [client: second holder] -> Lock service : acquire lock | The lease has expired, so the lock service grants the lock to C2 with a higher token 34.
+  C2 -> Storage [db: max_token] : write, token 34 | Storage accepts the write and saves 34 as the highest token it has seen.
+  * Storage: max_token = 34 | The storage remembers the highest token. It checks the token and applies the write in one atomic step.
+  C1 -x> Storage : write, token 33 | C1 wakes up and writes late. Token 33 is lower than 34, so the storage rejects it and C2's data stays safe.
+
+@@ outbox
+flow:
+  Service A [svc: orders] -> Orders DB [db: orders + outbox table] : BEGIN update + insert | One local transaction updates the order and inserts a row in the outbox table. It commits or fails as a whole.
+  Orders DB -> Write-ahead log [log: WAL or binlog] : commit order | Every commit goes to an ordered, durable log. This is the single source of the change order.
+  Write-ahead log -> CDC relay [worker: keeps its position] : changes | The relay reads the log from its saved position. After a restart it continues from there.
+  CDC relay -> Kafka topic [topic: orders events] : publish event | The relay publishes each outbox row to the broker. Delivery is at least once, so duplicates are possible.
+  Kafka topic -> Inventory [svc: idempotent consumer] : event | Each consumer handles a duplicate event safely.
+  Kafka topic -> Billing [svc: idempotent consumer] : event | Billing also reads the event. In a saga, a failed step runs compensations such as a refund and cancel order.
+
+@@ dst
+flow:
+  Seed [note: seed 4182] -> PRNG [svc: controls everything] : seed | One seed decides all choices below. The same seed and the same code give an identical run every time.
+  PRNG -> Workload [worker: random reads writes txns] : random operations | The workload sends random reads, writes and transactions.
+  PRNG -> Fault injector [worker: kill partition slow disk] : random faults | The injector kills nodes, cuts the network and slows disks at random moments.
+  Workload -> Database code [svc: real code in ONE thread] : operations | The real database code runs N nodes in one thread. All its I/O goes to the simulator.
+  Fault injector -> Simulator [svc: network disk and clock] : faults | The simulated network, disk and clock run much faster than real time: 1 second real is minutes to hours simulated.
+  Database code -> Simulator : all I/O | Because time and I/O are simulated, every run can be repeated exactly.
+  Database code -> Invariant checker [worker: no lost writes] : results | The checker tests that no writes are lost, runs are serializable and replicas converge.
+  * Invariant checker: fail: save seed 4182 | On a failure the seed is saved. You replay it to see the same bug again. On a pass the next seed runs.

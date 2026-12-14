@@ -47,6 +47,17 @@ diagram:
 
   Cost view:  children read ~60k tokens each, parent sees ~1.5k (40:1)
   Risk view:  detail not in the summary is lost for good
+flow:
+  User [user: research task] -> Orchestrator [model: plan spawn merge] : task | The orchestrator keeps the plan and only short summaries in its context.
+  Orchestrator -> Sub A [worker: fresh context], Sub B [worker: fresh context], Sub C [worker: fresh context] : spawn with task text | Spawn calls run in the same step. A child sees only the task text, not the parent history.
+  Sub A -> Tools [svc: search and file tools] : about 10 calls | Each child runs its own search and read loop. It reads about 60k tokens.
+  + Sub B -> Tools : about 10 calls
+  + Sub C -> Tools : about 10 calls
+  Sub A -> Orchestrator : summary 1.5k tokens | Only the summary goes back up. The parent sees about 1.5k tokens for each 60k that the child read (40:1).
+  + Sub B -> Orchestrator : summary 1.5k tokens
+  + Sub C -> Orchestrator : summary 1.5k tokens
+  * Orchestrator: detail lost | The orchestrator merges summaries. Detail that is not in a summary is lost for good.
+  Orchestrator -> User : final answer | The user gets the merged result.
 example: Task: compare four data-platform vendors for a CTO. Assume a Sonnet-class model priced at $3 per million input tokens and $15 per million output tokens. These prices are only for the example. Each search result adds 6,000 tokens. Each model call takes about 8 seconds, each search about 3 seconds, so one step is about 11 seconds. We ignore prompt caching to keep the numbers simple.
 Single agent. It starts with 5,000 tokens of context and makes 12 searches. Before search number i (i = 0 to 11) the context holds 5,000 + 6,000 × i tokens. Add these up. The base part is 12 × 5,000 = 60,000. The growth part is 6,000 × (0 + 1 + … + 11) = 6,000 × 66 = 396,000. Total input is 456,000 tokens, which costs 456,000 × $3 / 1,000,000 = $1.37. Output is 12 × 500 = 6,000 tokens, which costs $0.09. Total is about $1.46. Time is 12 × 11 = 132 seconds. Result: 12 searches, 3 per vendor.
 Orchestrator with 4 subagents, one per vendor, 10 searches each. A child starts with 3,000 tokens. Its input is 10 × 3,000 + 6,000 × (0 + … + 9) = 30,000 + 6,000 × 45 = 300,000 tokens. Four children read 1,200,000 tokens and write 4 × 10 × 500 = 20,000. The lead sends one planning call (4,000 tokens in) and one merge call (about 11,000 in, because it now holds four 1,500-token summaries). That is about 15,000 input and 3,000 output tokens. Total input is 1,215,000, which costs $3.65. Total output is 23,000, which costs $0.35. Total is about $3.99.
@@ -138,6 +149,13 @@ diagram:
         ^                                   |
         | forget: TTL, size cap, merge      | poison risk: bad notes
         +-----------------------------------+ return as instructions
+flow:
+  Session 1 [svc: context window] -> Memory store [store: files vectors graph] : write short dated note | The write path extracts a short fact such as "Uses Postgres 17 since Nov 2026", checks for duplicates and saves it.
+  * Memory store: old note replaced | When a fact changes, the old note is replaced, so the store does not hold both Postgres 15 and Postgres 17.
+  Memory store -> Session 2 [svc: empty at start] : MEMORY.md index | Days later, a new session starts empty. The index file is always loaded at the start.
+  Session 2 -> Memory store : search top-k on demand | For a large store, the agent embeds the question and finds the nearest notes by cosine similarity.
+  Memory store -> Session 2 : top 3 to 10 notes | The best notes go into the prompt in a labelled block, so the model can tell notes from the user's words.
+  * Memory store: bad note planted | Notes return as text in the prompt, so a bad note acts like a bad instruction. Show users what is stored.
 example: A coding agent helps one team. Assume a Sonnet-class model at $3 per million input tokens and $15 per million output tokens, for illustration only. Prompt caching is ignored.
 Step 1: Write. After each session, an extraction call reads a 20,000-token transcript and writes about 500 tokens of notes. Cost is 20,000 × $3 / 1,000,000 = $0.06 for input plus 500 × $15 / 1,000,000 = $0.0075 for output, about $0.07 per session.
 Step 2: Store. After 25 sessions the agent holds 2,000 notes of about 80 tokens each, which is 160,000 tokens. As vectors with 1,536 numbers of 4 bytes each, one note takes 6 KB, so 2,000 notes take about 12 MB. That is small for any vector database.

@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REQUIRED = ("value", "how", "intuition", "friction")
 OPTIONAL = ("terms", "history", "diagram", "animation", "example", "case", "mistakes", "tradeoffs", "practice", "interview", "quiz")
-SECTIONS = ("value", "terms", "history", "how", "diagram", "animation", "example", "case", "intuition", "mistakes", "tradeoffs", "friction",
+SECTIONS = ("value", "terms", "history", "how", "diagram", "animation", "flow", "example", "case", "intuition", "mistakes", "tradeoffs", "friction",
             "practice", "interview", "quiz")
 CASE_FIELDS = ("org", "year", "title", "problem", "built", "result", "lesson", "url")   # case: one line, 8 fields joined by " | "
 RAW = ("diagram", "animation", "flow")          # sections whose lines are kept as drawn (leading spaces matter)
@@ -153,6 +153,21 @@ DESIGN_REQUIRED = ("summary", "requirements", "estimates", "design", "deepdive",
 DESIGN_RE = re.compile(r"^(" + "|".join(DESIGN_SECTIONS) + r"|ref|title|category|level|concepts):\s*(.*)$")
 
 
+def compile_flow(flow, where, errs, max_steps=12, max_nodes=14):
+    """Compile a flow: section (content/patterns/README.md syntax) into the architecture diagram JSON for web/arch.js
+    (tools/arch.py). Returns the JSON string, or None after adding errors."""
+    import json as _json, patterns as _pat, arch as _arch
+    fe = []
+    nodes_, order_, steps_ = _pat.parse_flow([(f"{where} flow", x) for x in flow if x.strip()], where, fe)
+    if not 3 <= len(steps_) <= max_steps: fe.append(f"{where}: flow has {len(steps_)} steps (need 3-{max_steps})")
+    if not 3 <= len(order_) <= max_nodes: fe.append(f"{where}: flow has {len(order_)} nodes (need 3-{max_nodes})")
+    errs.extend(fe)
+    if fe: return None
+    dg = _arch.compile(nodes_, order_, steps_, where, [])
+    if len(dg["edges"]) and max(n[3] for n in dg["nodes"]) > 20 + 5 * 230: errs.append(f"{where}: flow is more than 6 columns deep"); return None
+    return _json.dumps(dg, ensure_ascii=False, separators=(",", ":"))
+
+
 def load_designs(nodes, errs, extra=()):
     """content/design/*.txt: '@@ id' then title:, category:, level:, concepts: id, id, ... and the design sections."""
     designs, cur, sec, cur_file = [], None, None, None
@@ -208,18 +223,8 @@ def load_designs(nodes, errs, extra=()):
         flow = d["rd"].pop("flow", None)
         d["w"] = sum(words(p) for ps in d["rd"].values() for p in ps); d["rm"] = max(1, round(d["w"] / WPM))
         if flow:
-            # the architecture diagram (tools/arch.py), stored as one JSON paragraph so the server keeps it like any section
-            import json as _json, patterns as _pat, arch as _arch
-            fe = []
-            nodes_, order_, steps_ = _pat.parse_flow([(f"design {d['id']} flow", x) for x in flow if x.strip()], f"design {d['id']}", fe)
-            if not 3 <= len(steps_) <= 12: fe.append(f"design {d['id']}: flow has {len(steps_)} steps (need 3-12)")
-            if not 3 <= len(order_) <= 14: fe.append(f"design {d['id']}: flow has {len(order_)} nodes (need 3-14)")
-            errs.extend(fe)
-            if not fe:
-                warn = []
-                dg = _arch.compile(nodes_, order_, steps_, f"design {d['id']}", warn)
-                if len(dg["edges"]) and max(n[3] for n in dg["nodes"]) > 20 + 5 * 230: errs.append(f"design {d['id']}: flow is more than 6 columns deep")
-                d["rd"]["arch"] = [_json.dumps(dg, ensure_ascii=False, separators=(",", ":"))]
+            dg = compile_flow(flow, f"design {d['id']}", errs, max_steps=12)
+            if dg: d["rd"]["arch"] = [dg]
     return designs
 
 
@@ -420,6 +425,11 @@ def load(root=None, extra=(), extra_designs=()):
             for q in r["rd"].get(qs, []):
                 if q.count(QUIZ_SEP) != 1: errs.append(f"read {k}: {qs} line needs one ' || ': {q[:50]!r}")
         errs.extend(f"read {k}: {e}" for e in check_animation(r["rd"].get("animation", [])))
+        if r["rd"]["flow"]:
+            # an architecture diagram replaces the ASCII diagram in the page (the ASCII stays in the file as the record)
+            dg = compile_flow(r["rd"]["flow"], f"read {k}", errs)
+            if dg: r["rd"]["arch"] = [dg]
+        del r["rd"]["flow"]
         for s in OPTIONAL:
             if not r["rd"][s]: del r["rd"][s]
 
@@ -458,12 +468,12 @@ def load(root=None, extra=(), extra_designs=()):
     for nid, v in nodes.items():
         r = reads[nid]
         v.update(rd=r["rd"], refs=r["refs"], deep=bool(r.get("deep")))
-        w = sum(words(p) for ps in r["rd"].values() for p in ps)
+        w = sum(words(p) for k_, ps in r["rd"].items() if k_ != "arch" for p in ps)
         v["w"] = w; total_words += w
         extra = sum(words(e["r"]) + 3 for e in kids[nid] + pars[nid] + sides[nid])
         v["rm"] = max(1, round((w + extra) / WPM))
     for i, r in enumerate(layer_reads):
-        w = sum(words(p) for ps in r["rd"].values() for p in ps)
+        w = sum(words(p) for k_, ps in r["rd"].items() if k_ != "arch" for p in ps)
         total_words += w
         cnt = sum(1 for v in nodes.values() if v["l"] == i)
         r.update(id=f"L{i}", l=i, n=LAYERS[i]["n"], d=LAYERS[i]["d"], w=w, rm=max(1, round((w + cnt * 4) / WPM)))

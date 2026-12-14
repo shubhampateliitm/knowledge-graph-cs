@@ -38,6 +38,13 @@ diagram:
   +--------------------------------------------------------+
   on failure: download state, rewind inputs to offsets of chk-N
   on rescale: move whole key groups, e.g. 3 tasks -> 4 tasks
+flow:
+  Device events [stream: keyed by device_id] -> Task 0 [worker: RocksDB groups 0-42], Task 1 [worker: RocksDB groups 43-84], Task 2 [worker: RocksDB groups 85-127] : hash(key) to key group | Each event goes to one task by its key group. The same key always reaches the same task, so state needs no lock.
+  * Task 0: state in RocksDB | State is stored as bytes in memory tables, flushed to immutable SST files on local disk. The state can be as large as the disk.
+  Task 0, Task 1, Task 2 ~> Durable store [store: S3 or HDFS] : barrier N: new SST files | On a barrier each task writes its snapshot in the background. An incremental checkpoint uploads only new SST files.
+  * Task 1: crashed, local disk lost | The local disk is lost with the task, so the state must come from a durable copy.
+  Durable store -> Task 1 : state of chk-N | The job downloads the state of the last completed checkpoint, and the inputs rewind to the offsets of chk-N.
+  * Task 2: rescale 3 to 4 tasks | To scale out, the engine moves whole key groups to the new task. It never rehashes single keys.
 example: A pipeline reads ad impressions from Kafka. Each event has a device ID and an event ID. The job does two things: it drops events whose ID was already seen in the last 24 hours (deduplication), and it counts impressions per device per day. There are about 100 million active devices, and the job runs with parallelism 20 and max parallelism 128.
 First, key assignment. 128 key groups are spread over 20 tasks, so each task gets 6 or 7 key groups (8 tasks get 7 and 12 tasks get 6, which adds to 128). Device d1 hashes to key group 45, so it goes to task floor(45 × 20 / 128) = floor(7.03) = 7. Every event of d1 goes to task 7 and no other task ever sees d1.
 Second, state size. The count state per device is a key (16 bytes) plus a counter (8 bytes) plus RocksDB overhead, say about 50 bytes in total. For 100 million devices that is roughly 5 GB, or 250 MB per task. On the Java heap, with one boxed Long and one String per entry, the same data would be roughly 3 times larger and would put heavy pressure on the garbage collector. The deduplication state is larger: if 500 million event IDs arrive per day, with 16 bytes per ID plus overhead of about 20 bytes, that is about 18 GB, or 0.9 GB per task. A 24-hour TTL deletes each ID one day after it was written, so the size stays flat.

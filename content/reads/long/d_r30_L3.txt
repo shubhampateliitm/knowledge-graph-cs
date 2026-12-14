@@ -193,6 +193,13 @@ diagram:
        |
        v   executor (iterators / vectorized batches)
   Result rows
+flow:
+  Client [client: SQL text] -> Parser [svc: lexer and grammar] : SELECT city count | The lexer cuts the text into tokens. The parser builds a syntax tree from the grammar.
+  Parser -> Analyzer [svc: names and types] : syntax tree | The analyzer resolves table names, column types and functions against the catalog.
+  Analyzer -> Optimizer [svc: laws and cost] : logical plan | The query becomes a tree of relational algebra: Limit, Sort, Aggregate, Filter, Join, Scan.
+  Optimizer -> Executor [worker: iterators or batches] : physical plan | The optimizer uses algebra laws, statistics and cost. It picks a hash aggregate and a broadcast hash join.
+  Executor -> Tables [store: orders and customers] : scan with filter | The filter amount > 1000 is pushed down to the reader, so fewer rows are read.
+  Executor -> Client : result rows | The executor returns the final rows to the client.
 example: Take two tables: orders(id, cid, amount) with 50 million rows and customers(id, city) with 2 million rows. Query: "top five cities by number of orders above 1000".
 SELECT c.city, COUNT(*) AS n FROM orders o JOIN customers c ON o.cid = c.id WHERE o.amount > 1000 GROUP BY c.city ORDER BY n DESC LIMIT 5;
 Follow the stages. The parser builds the tree. The analyzer checks that o.amount is a numeric column and that c.city exists. The logical plan is Limit(Sort(Aggregate(Filter(Join(orders, customers))))). The optimizer applies two laws. The filter amount > 1000 involves only orders, so it moves below the join and, in Parquet, into the file scan. If 1% of orders pass, 500,000 rows reach the join instead of 50 million. Column pruning means the scan reads only cid and amount from orders and only id and city from customers. Since customers is small (2 million rows, maybe 60 MB for two columns), it is broadcast to every worker and a hash table is built in memory. Orders are streamed and probed, with no shuffle of the large side. Then a partial aggregate counts per city on each worker, and a final aggregate merges the counts: only a few thousand cities, so the network cost is tiny. Sort and limit become a top-5 operation (a heap), and no full sort of the cities is needed.
@@ -353,6 +360,14 @@ diagram:
                                  +-----------------------------+
   Crash before L3 is durable: no commit record -> undo -> A, B unchanged
   Crash after L3, pages not written: redo from log -> A=7000, B=8000
+flow:
+  App [client: BEGIN transfer] -> Buffer pool [cache: pages A and B in RAM] : update A and B | The app moves 5000 from A to B. The pages change in memory only: A 12000 to 7000.
+  Buffer pool -> WAL [log: append-only on disk] : log records L1 L2 | Each change first creates a log record with the old and new values.
+  App -> WAL : COMMIT L3 + fsync | Commit is answered only after the commit record is durable on disk. This is one sequential write.
+  WAL -> App : committed | The app gets its answer. The data pages are still only in memory.
+  Buffer pool ~> Data files [store: pages A and B] : write later | Pages are written later in any order. The WAL rule says their log is durable first.
+  * WAL: crash before L3 | There is no commit record, so recovery undoes the work and A and B stay unchanged.
+  * WAL: crash after L3 | The commit record is on disk, so recovery redoes the work from the log: A is 7000 and B is 8000.
 example: Follow a transfer of 5,000 rupees. Account A holds 12,000 and B holds 3,000. The transaction runs: read A, write A = 7,000, read B, write B = 8,000, commit.
 Atomicity and durability. The log gets three records: L1 (T1 changed A from 12,000 to 7,000), L2 (T1 changed B from 3,000 to 8,000) and L3 (T1 commit). Suppose the machine loses power after L2 reaches the disk but before L3. On restart, recovery finds T1 with no commit record, so it undoes L2 and L1 using the old values: A is 12,000 and B is 3,000, as if the transfer never began. Suppose instead power fails right after L3 is flushed but before the data pages were written. Recovery finds the commit record and redoes L1 and L2, so A is 7,000 and B is 8,000. In both cases the total remains 15,000. Cost: one log flush at commit. If a flush takes 0.5 ms and each commit flushes alone, the limit is about 2,000 commits per second. With group commit, if 100 transactions arrive during one flush, they share it, and the limit becomes about 200,000 per second (limited by CPU and other things).
 Isolation. Add a second transaction T2 that reads both balances to compute a total. Under read committed, T2 sees only committed data, but each statement gets a fresh view. If T2 reads A before T1 commits (12,000) and reads B after T1 commits (8,000), it reports 20,000, a total that never existed. Under snapshot isolation or serializable, both reads come from one snapshot and the total is 15,000.

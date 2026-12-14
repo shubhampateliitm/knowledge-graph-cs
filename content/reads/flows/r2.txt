@@ -1,0 +1,126 @@
+# Flows for deep reads, batch r2
+# skip clickhouse: file and part layout with index marks, not messages between parts
+# skip lucene: segment file layout and index structure
+# skip dbt: lineage graph of models, not parts that send messages
+# skip ml: a lifecycle loop of steps, not parts that talk to each other
+# skip declpipelines: a short chain of tables; boxes and arrows add little
+# skip blockchain: linked blocks and a Merkle tree (data structure)
+# skip gpucomp: hardware layout of a GPU chip
+# skip layernorm: tensor shapes and a formula layout
+# skip claude: stages of training and serving, a process list
+# skip llama: layers inside one model (a stack with no messages)
+# skip deepseek: layers inside one model plus a formula
+# skip bitcoin: linked blocks and a Merkle tree (data structure)
+# skip applem: chip layout and memory map
+# skip armisa: licence tree plus a bit field of an instruction
+# skip x86: pipeline stages inside one CPU core
+# skip amdgpu: package layout of one chip
+# skip cxl: hardware topology and latency table
+
+@@ fdb
+flow:
+  Client [client: app] -> Proxy [gateway: read version and commit] : getReadVersion | The client asks a proxy for a read version, so its reads see everything committed before it started.
+  Proxy -> Sequencer [svc: version counter] : latest committed version | The proxy batches requests from many clients and asks the sequencer for the latest committed version.
+  Client -> Storage servers [db: B-tree + 5 s of versions] : read at version | The client reads directly from storage servers at that version. Writes are only buffered in the client.
+  Client -> Proxy : writes + conflict ranges | At commit, the client sends its writes and the key ranges it read and wrote to a commit proxy.
+  Proxy -> Conflict checker [svc: resolver role] : conflict ranges | A resolver knows which key ranges recent commits wrote. If a key this transaction read changed, it is aborted and retried.
+  Proxy -> Log servers [log: replicated fsync] : push mutations | Every log replica must make the mutations durable on disk before the proxy reports success.
+  Log servers ~> Storage servers : pull and apply | Storage servers pull mutations from the log servers in the background and apply them.
+  * Sequencer: new generation | If a transaction role fails, a new transaction system is recruited. Median recovery was about 3 seconds.
+
+@@ memcached
+flow:
+  Web server [client: client library] -> Memcached A [cache: hash table + slabs], Memcached B [cache: independent], Memcached C [cache: independent] : multi-get in parallel | The client library hashes each key to pick a server. The servers do not talk to each other.
+  Memcached A -x> Web server : miss | A miss means the key is not in memory. The page is only as fast as its slowest server.
+  Web server -> Database [db: source of truth] : read the row | On a miss, the application reads the database.
+  Web server -> Memcached A : set key with TTL | The application then stores the value in the cache with a TTL for the next reader.
+  Web server -> Database : update the row | On a write, the application updates the database first.
+  Web server -> Memcached A : delete key | Then it deletes the key. It does not set it, because two writers could leave an old value in the cache.
+  Database ~> Invalidator [worker: commit-log daemon] : committed changes | A daemon reads the commit log, so every write path invalidates the cache, even one the application forgot.
+  Invalidator ~> Memcached A, Memcached B, Memcached C : delete key | The daemon sends deletes to every cache cluster.
+  * Memcached C: removed from ring | With consistent hashing, removing one server moves only that server's keys.
+
+@@ openrtb
+flow:
+  Player [client: CTV player or SSAI] -> SSP [svc: exchange] : ad request, 90 s break | The player or SSAI server asks the SSP for ads to fill a break.
+  SSP -> DSP A [svc: bidder], DSP B [svc: bidder], DSP C [svc: bidder] : BidRequest, tmax=500 | The SSP sends one BidRequest to each DSP. Each DSP has only a short time to decide.
+  DSP A, DSP B -> SSP : BidResponse, CPM + VAST | A DSP answers with a price in CPM and the ad markup, for example VAST.
+  DSP C -x> SSP : 204 no bid | Most requests get no bid. An empty 204 answer is cheap for both sides.
+  * SSP: auction and pod fill | The SSP drops late bids, checks floors, deals and blocks, ranks the rest, and fills the 90 seconds.
+  SSP -> Player : VAST for winners | The player gets the winning ads and plays them.
+  SSP ~> DSP A : burl, bill at price | The billing notice fires when the ad starts. It should drive billing, with the price filled in.
+  SSP ~> DSP B : lurl, loss code 102 | A loser gets a loss notice with a reason code. 102 means it lost to a higher bid.
+
+@@ mpp
+flow:
+  Client [client: SQL text] -> Coordinator [svc: parse and optimize] : SQL query | The coordinator parses the SQL, binds names, and chooses a plan with the lowest estimated cost.
+  * Coordinator: plan cut in fragments | Exchange operators cut the plan into fragments. The coordinator assigns input splits to workers.
+  Coordinator -> Scan worker 1 [worker: scan filter partial agg], Scan worker 2 [worker: scan filter partial agg] : assign splits | Each worker scans its splits, filters, joins with the small table and computes partial aggregates.
+  Scan worker 1, Scan worker 2 -> Final agg 1 [worker: merge partial rows], Final agg 2 [worker: merge partial rows] : repartition by group key | Equal keys hash to the same worker, so every match meets somewhere and none is missed.
+  Final agg 1, Final agg 2 -> Coordinator : gather final rows | Each final aggregate merges the partial rows. The coordinator collects the result.
+  Coordinator -> Client : result rows | The client receives the result of the query.
+  Scan worker 2 -x> Coordinator : worker fails | In Trino a worker failure fails the whole query, unless fault-tolerant mode spools exchange data.
+
+@@ batchproc
+flow:
+  Scheduler [svc: DAG of stages] -> Map tasks [worker: read filter partial agg] : stage 1, ~32,000 tasks | Narrow steps run chained inside one task. A 4 TB input becomes about 32,000 partitions.
+  Object storage [store: 128 MB partitions] -> Map tasks : read one partition each | Each task reads one partition, usually about 128 MB, and aggregates it partly before any shuffle.
+  Map tasks -> Reduce tasks [worker: final aggregate or join] : shuffle hash(key) mod R | Each map task writes R buckets to local disk. Each reduce task fetches its bucket from every map task.
+  Scheduler -> Reduce tasks : stage 2 after stage 1 | A stage starts only when its parent stages have finished.
+  Scheduler ~> Map tasks : backup copy of slow task | A slow task holds up the whole stage, so a backup copy runs and the first to finish wins.
+  Map tasks -x> Scheduler : task lost | If a task is lost, the scheduler re-runs only that task from its inputs, using lineage.
+  Reduce tasks -> Table [lake: Delta or Iceberg] : temp files, one commit | Only one attempt per task is committed, and the output is published in one atomic step.
+  * Table: version N+1 | Running the job twice for the same partition leaves the same table, so the job is idempotent.
+
+@@ zookeeper
+flow:
+  Client [client: session and watches] -> Follower A [svc: tree in memory] : write /app/config | A client sends its write to the server it is connected to.
+  Follower A -> Leader [svc: ZAB leader] : forward write | A follower forwards the write to the leader. The leader gives it a new zxid.
+  Leader -> Follower A, Follower B [svc: tree in memory] : proposal zxid 7:42 | The leader writes the transaction to its log and sends a proposal to all followers.
+  Follower A, Follower B -> Leader : ack after log write | Each follower writes the proposal to its disk log and then sends an acknowledgement.
+  Leader -> Follower A, Follower B : commit | With acknowledgements from a quorum, the leader sends a commit. Every server applies it in zxid order.
+  Follower A -> Client : reply after commit | The client gets its reply only after the commit.
+  Leader -x> Follower B : leader fails | The followers run a fast election for the server with the highest zxid.
+  * Follower B: new leader, new epoch | The new leader raises the epoch, syncs the followers, and then broadcast restarts. The epoch makes the old leader's messages ignorable.
+
+@@ reactloop
+flow:
+  Agent loop [svc: host program] -> Model [model: REASON] : context + tools | The host sends the task, instructions, tools and all earlier steps. The context is the agent's memory.
+  Model -> Agent loop : tool call (ACT) | The model reasons about what is unknown and returns a tool call, not a final answer.
+  Agent loop -> Tool runner [worker: shell search API] : run the tool | The host runs the tool. Errors come back as results, so the model can adapt.
+  Tool runner -> Agent loop : observation | The result of the tool is the observation.
+  * Agent loop: context grows | The host appends the call and its result to the context.
+  Agent loop -> Model : context + result | The model is called again with the longer context. The loop repeats.
+  Model -> Agent loop : final answer, stop | When the model returns a final answer, or a check passes, the loop stops.
+  Agent loop -> Person [user: human input] : ask when stuck | Limits on steps, tokens, time and cost end the loop. The agent can also ask a human for help.
+
+@@ nvme
+flow:
+  CPU core [worker: one queue pair per core] -> NVMe controller [svc: fetch cmds by DMA] : command + doorbell | The driver writes a 64-byte command into the submission queue, then rings the doorbell with one write.
+  NVMe controller -> FTL map [cache: LBA to page in DRAM] : look up the page | The controller maps the logical block address to a flash page. The table needs about 1 GB of DRAM per 1 TB.
+  NVMe controller -> NAND dies [store: 8-16 channels] : read page, 50-100 us | Many dies work in parallel across channels. That is why the drive needs a high queue depth.
+  NVMe controller -> Host memory [cache: data buffer] : DMA data | The drive writes the data straight into the host buffer with DMA.
+  NVMe controller -> CPU core : 16 B completion entry | The drive posts an entry in the completion queue on the same core. A phase bit marks it as new.
+  CPU core -> NVMe controller : write command | A write uses the same queue pair and the same single doorbell write.
+  NVMe controller -> NAND dies : program page | Flash cannot overwrite a page, so the controller writes the data to a free page.
+  * FTL map: new page, old page stale | The old page becomes stale. Garbage collection later copies live pages away and erases the block.
+
+@@ dagster
+flow:
+  Daemon [worker: automation ticks] -> Event log [db: PostgreSQL] : read asset state | On each tick the daemon reads the event log and checks each asset's AutomationCondition.
+  * Daemon: eager condition true | An upstream partition was updated and no dependency is missing, so the daemon requests a run.
+  Daemon -> Run worker [worker: executes steps] : launch run, execution plan | The run launcher starts a run worker. It runs the steps of the plan in order of dependencies.
+  Run worker -> Event log : step events, results | Each step writes structured events: started, materialized with metadata, and check results.
+  Run worker -x> Event log : blocking check failed | A failed blocking check stops downstream automation from using bad data.
+  Reader [user: data engineer] -> Webserver [svc: UI and GraphQL] : open asset catalog | The webserver shows each partition of an asset as fresh, stale or missing.
+  Webserver -> Event log : query partition status | The catalog is built from the event log, for example partition 10-23 failed and 10-25 is missing.
+
+@@ scylla
+flow:
+  Client [client: shard-aware driver] -> Shard 2 [worker: reactor + memtable] : write, token on shard 2 | The driver hashes the key and sends the request directly to the core that owns the partition.
+  Shard 2 -> NVMe SSD [store: commit log + SSTables] : append to commit log | The shard appends the write to its commit log for durability, with direct I/O and no page cache.
+  * Shard 2: memtable updated | The write is applied to the shard's memtable in memory.
+  Shard 2 -> Client : ack | The write is acknowledged. No mutex and no context switch was needed.
+  Client -> Shard 0 [worker: wrong shard] : request to wrong shard | If a request reaches the wrong shard, it still works.
+  Shard 0 -> Shard 2 : forward by lock-free queue | The receiving shard forwards the request with a message. This costs a little extra CPU but stays correct.
+  Shard 2 -> NVMe SSD : read SSTables, direct I/O | A cache miss reads SSTables. Bloom filters and partition indexes skip files.
